@@ -1,0 +1,12 @@
+# Test-only: the OpenSearch container has no network and contains synthetic data.
+sinks:
+  search:
+    type: elasticsearch
+    inputs:
+      - raw_envelope
+    endpoints:
+      - http://127.0.0.1:9200
+    api_version: v8
+    id_key: event_id
+    bulk:
+      index: atls-integration-test

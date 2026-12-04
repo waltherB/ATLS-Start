@@ -1,0 +1,30 @@
+# Development backend connection; provision TLS and the write alias first.
+data_dir: /var/lib/vector
+transforms:
+  search_document:
+    type: remap
+    inputs:
+      - raw_envelope
+    # The Elasticsearch sink removes id_key; keep the envelope's event_id.
+    source: '._document_id = .event_id'
+sinks:
+  search:
+    type: elasticsearch
+    inputs:
+      - search_document
+    endpoints:
+      - https://localhost:9200
+    api_version: v8
+    id_key: _document_id
+    bulk:
+      index: atls-logs-write
+    tls:
+      ca_file: /run/atls/tls/ca.crt
+      crt_file: /run/atls/tls/vector.crt
+      key_file: /run/atls/tls/vector.key
+      verify_certificate: true
+      verify_hostname: true
+    buffer:
+      type: disk
+      max_size: 536870912
+      when_full: block

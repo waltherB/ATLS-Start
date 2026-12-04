@@ -1,0 +1,118 @@
+#!/usr/bin/expect -f
+set timeout 90
+if {[llength $argv] != 1} {
+    puts stderr "Usage: expect tests/cockpit-login.exp image.qcow2"
+    exit 2
+}
+set image [file normalize [lindex $argv 0]]
+if {![file isfile $image]} {
+    puts stderr "QCOW2 image does not exist: $image"
+    exit 2
+}
+proc require_prompt {pattern} {
+    global spawn_id
+    expect -re $pattern {
+        return $expect_out(0,string)
+    } timeout {
+        error "Timed out waiting for $pattern"
+    } eof {
+        error "VM exited while waiting for $pattern"
+    }
+}
+set work [exec mktemp -d]
+set qemu_pid ""
+set result_code [catch {
+    exec qemu-img create -q -f qcow2 -F qcow2 -b $image $work/test.qcow2
+    file copy /opt/homebrew/share/qemu/edk2-arm-vars.fd $work/vars.fd
+    set password [exec openssl rand -hex 24]
+    spawn -noecho qemu-system-aarch64 -machine virt,accel=hvf -cpu host -smp 2 -m 2048 \
+        -drive if=pflash,format=raw,readonly=on,file=/opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+        -drive if=pflash,format=raw,file=$work/vars.fd \
+        -drive if=none,id=os,format=qcow2,file=$work/test.qcow2 \
+        -device virtio-blk-pci,drive=os -device virtio-gpu-pci \
+        -netdev user,id=net,restrict=on,hostfwd=tcp:127.0.0.1:19090-:9090 \
+        -device virtio-net-pci,netdev=net -nographic
+    set qemu_pid [exp_pid]
+    set prompt [require_prompt {Management IPv4 address \[([0-9.]+)\]: }]
+    regexp {\[([0-9.]+)\]} $prompt unused guest_ip
+    send -- "\r"
+    require_prompt {Trusted management IPv4 network .*: }
+    send -- "\r"
+    require_prompt {SSH public key: }
+    send -- "\r"
+    require_prompt {New password:}
+    log_user 0
+    send -- "$password\r"
+    require_prompt {Retype new password:}
+    send -- "$password\r"
+    require_prompt {updated successfully}
+    log_user 1
+    set prompt [require_prompt {(?i)sha256 Fingerprint=([A-F0-9:]+)}]
+    regexp {=([A-Fa-f0-9:]+)} $prompt unused fingerprint
+    set fingerprint [string toupper $fingerprint]
+    require_prompt {login:}
+
+    set available 0
+    for {set attempt 0} {$attempt < 90} {incr attempt} {
+        if {![catch {exec curl --noproxy "*" --insecure --silent --fail --max-time 2 \
+            https://127.0.0.1:19090/ping} ping] && [string match "*cockpit*" $ping]} {
+            set available 1
+            break
+        }
+        after 1000
+    }
+    if {!$available} { error "Cockpit did not become ready" }
+    set certificate [exec openssl s_client -connect 127.0.0.1:19090 -showcerts << "" 2>/dev/null]
+    if {![regexp -- {-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----} $certificate pem]} {
+        error "No Cockpit TLS certificate"
+    }
+    set certfile [open $work/cockpit.cert w]
+    puts $certfile $pem
+    close $certfile
+    set actual [exec openssl x509 -in $work/cockpit.cert -noout -fingerprint -sha256]
+    if {![string match "*$fingerprint*" [string toupper $actual]]} {
+        error "Cockpit certificate differs from console fingerprint"
+    }
+    set curl_args [list curl --noproxy "*" --silent --show-error --fail --max-time 30 \
+        --cacert $work/cockpit.cert --connect-to "$guest_ip:9090:127.0.0.1:19090"]
+    set login [exec {*}$curl_args --config - --cookie-jar $work/cookies \
+        "https://$guest_ip:9090/cockpit/login" << "user = \"atlsadmin:$password\"\n"]
+    if {![regexp {"csrf-token"\s*:\s*"[^"]+"} $login]} {
+        error "Cockpit password authentication failed"
+    }
+    if {[catch {exec {*}$curl_args --cookie $work/cookies "https://$guest_ip:9090/"} landing]} {
+        error "Authenticated Cockpit landing page failed: $landing"
+    }
+    if {![string match {*id="shell-page"*} $landing]} {
+        error "Authenticated landing page did not contain the Cockpit shell"
+    }
+    foreach asset {
+        shell/shell.js shell/shell.css shell/po.js
+        base1/cockpit.js manifests-i18n.js
+    } {
+        exec {*}$curl_args --cookie $work/cookies --output /dev/null \
+            "https://$guest_ip:9090/cockpit/@localhost/$asset"
+    }
+    set page [exec {*}$curl_args --cookie $work/cookies \
+        "https://$guest_ip:9090/cockpit/@localhost/atls/index.html"]
+    if {![string match "*Service status*" $page]} {
+        error "ATLS status page did not load"
+    }
+} result]
+log_user 1
+if {$qemu_pid ne ""} {
+    if {[catch {exec kill -TERM $qemu_pid} cleanup_error]} {
+        puts stderr "Could not terminate test VM: $cleanup_error"
+        set result_code 1
+    }
+    if {[catch {close; wait} cleanup_error]} {
+        puts stderr "Could not reap test VM: $cleanup_error"
+        set result_code 1
+    }
+}
+file delete -force $work
+if {$result_code != 0} {
+    puts stderr $result
+    exit 1
+}
+puts "Cockpit password login, authenticated landing page, browser assets, and ATLS page passed"

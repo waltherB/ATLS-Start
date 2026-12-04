@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+image="docker.io/library/node@sha256:dbfc182a6fa77abdfded8170166d26879e4ed30401683c2e46f1acd5ba55805d"
+
+command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
+[[ $(id -u) != 0 ]] || { echo "Run the Cockpit tests with rootless Podman" >&2; exit 1; }
+[[ $(podman info --format '{{.Host.Arch}}') == arm64 ]] || {
+    echo "This test currently requires an ARM64 Podman host" >&2
+    exit 1
+}
+podman image exists "$image" || {
+    printf 'Pull the pinned test image first: podman pull %s\n' "$image" >&2
+    exit 1
+}
+
+podman run --rm --pull=never --network none --security-opt label=disable \
+    --volume "$project_dir/components/cockpit:/component:ro" \
+    --volume "$project_dir/tests/cockpit:/tests:ro" \
+    --env APP_JS=/component/app.js \
+    --env SETUP_JS=/component/setup.js \
+    --env SEARCH_JS=/component/search.js \
+    --env RUNTIME_JS=/component/runtime.js \
+    --env DASHBOARDS_JS=/component/dashboards.js \
+    "$image" node --test /tests/status.test.cjs /tests/setup.test.cjs /tests/search.test.cjs /tests/runtime.test.cjs /tests/dashboards.test.cjs

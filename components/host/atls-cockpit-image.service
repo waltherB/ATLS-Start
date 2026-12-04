@@ -1,0 +1,9 @@
+[Unit]
+Description=Load the bundled ATLS Cockpit image
+ConditionPathExists=/etc/atls/console-enrolled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/atls-load-cockpit
+RemainAfterExit=yes
+TimeoutStartSec=180

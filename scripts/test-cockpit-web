@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+image="quay.io/cockpit/ws@sha256:74a49f766f55b2aaaf9d23c9b25aaa5763ddbc941ca6087fcecac24cf98cd909"
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+
+command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
+command -v timeout >/dev/null || { echo "timeout is required" >&2; exit 1; }
+[[ $(id -u) != 0 ]] || { echo "Run the Cockpit test with rootless Podman" >&2; exit 1; }
+[[ $(podman info --format '{{.Host.Arch}}') == arm64 ]] || {
+    echo "This test currently requires an ARM64 Podman host" >&2
+    exit 1
+}
+podman image exists "$image" || {
+    printf 'Pull the pinned test image first: podman pull %s\n' "$image" >&2
+    exit 1
+}
+
+work=$(mktemp -d)
+container=""
+cleanup() {
+    status=$?
+    trap - EXIT
+    if [[ -n $container ]] && ! podman rm -f "$container" >/dev/null; then
+        echo "Failed to remove Cockpit test container $container" >&2
+        status=1
+    fi
+    rm -rf -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+mkdir -p "$work/cockpit/ws-certs.d"
+cp "$project_dir/components/host/"{cockpit.conf,ssh_config} "$work/cockpit/"
+cp /usr/lib/os-release "$work/cockpit/os-release"
+touch "$work/cockpit/ssh_known_hosts"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+    -addext subjectAltName=DNS:localhost \
+    -keyout "$work/cockpit/ws-certs.d/50-atls.key" \
+    -out "$work/cockpit/ws-certs.d/50-atls.cert" >/dev/null 2>&1
+# The enclosing temporary directory is private to the test user.
+chmod -R a+rX "$work/cockpit"
+container=$(podman run -d --pull=never --network none \
+    --user 65532:65532 \
+    --passwd-entry=atls-cockpit:x:65532:65532:ATLS-Cockpit:/run:/sbin/nologin \
+    --env HOME=/run --cap-drop all --security-opt no-new-privileges \
+    --security-opt label=disable --read-only --tmpfs /run:rw,nosuid,nodev,mode=1777 \
+    --volume "$work/cockpit:/etc/cockpit:ro" \
+    --volume "$work/cockpit/os-release:/etc/os-release:ro" \
+    --volume "$work/cockpit/ssh_config:/etc/ssh/ssh_config:ro" \
+    --env COCKPIT_SSH_KNOWN_HOSTS_FILE=/etc/cockpit/ssh_known_hosts \
+    "$image" /container/label-run --address 127.0.0.1 --port 19090)
+
+for attempt in {1..20}; do
+    if response=$(printf 'GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' |
+        timeout 5 podman exec -i "$container" openssl s_client -quiet \
+            -connect 127.0.0.1:19090 -servername localhost 2>/dev/null) &&
+        grep -q '^HTTP/1.1 200' <<< "$response"; then
+        echo "Cockpit TLS endpoint responded in the isolated container"
+        exit 0
+    fi
+    sleep 1
+done
+
+echo "Cockpit TLS endpoint did not become ready" >&2
+podman logs "$container" >&2
+exit 1

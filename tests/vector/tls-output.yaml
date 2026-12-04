@@ -1,0 +1,8 @@
+sinks:
+  test_output:
+    type: file
+    inputs:
+      - raw_envelope
+    path: /output/events.jsonl
+    encoding:
+      codec: json

@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+search_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a"
+vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+node_image="docker.io/library/node@sha256:dbfc182a6fa77abdfded8170166d26879e4ed30401683c2e46f1acd5ba55805d"
+dashboards_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd"
+prepared_search="${ATLS_TEST_SEARCH_ENROLLMENT:-no}"
+test_dashboards="${ATLS_TEST_DASHBOARDS:-no}"
+test_lifecycle="${ATLS_TEST_ISM_LIFECYCLE:-yes}"
+[[ $prepared_search == yes || $prepared_search == no ]] || {
+    echo "ATLS_TEST_SEARCH_ENROLLMENT must be yes or no" >&2
+    exit 1
+}
+[[ $test_dashboards == yes || $test_dashboards == no ]] || {
+    echo "ATLS_TEST_DASHBOARDS must be yes or no" >&2
+    exit 1
+}
+[[ $test_lifecycle == yes || $test_lifecycle == no ]] || {
+    echo "ATLS_TEST_ISM_LIFECYCLE must be yes or no" >&2
+    exit 1
+}
+[[ $test_dashboards != yes || $prepared_search == yes ]] || {
+    echo "Dashboards qualification requires ATLS_TEST_SEARCH_ENROLLMENT=yes" >&2
+    exit 1
+}
+for tool in podman openssl; do
+    command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
+done
+if [[ $prepared_search == yes ]]; then
+    podman image exists localhost/atls-simple-foundation:dev-arm64 || {
+        echo "Build the current foundation container before testing search enrollment" >&2
+        exit 1
+    }
+fi
+[[ $(id -u) != 0 ]] || { echo "Run the security tests with rootless Podman" >&2; exit 1; }
+[[ $(podman info --format '{{.Host.Arch}}') == arm64 ]] || {
+    echo "This test currently requires an ARM64 Podman host" >&2
+    exit 1
+}
+for image in "$search_image" "$vector_image" "$node_image"; do
+    podman image exists "$image" || {
+        printf 'Pull the pinned test image first: podman pull %s\n' "$image" >&2
+        exit 1
+    }
+done
+if [[ $test_dashboards == yes ]] && ! podman image exists "$dashboards_image"; then
+    printf 'Pull the pinned Dashboards test image first: podman pull %s\n' "$dashboards_image" >&2
+    exit 1
+fi
+
+umask 077
+work=$(mktemp -d)
+container=""
+helper=""
+dashboards=""
+suspended=false
+secrets=()
+volumes=()
+cleanup() {
+    status=$?
+    trap - EXIT
+    if [[ -n $dashboards ]]; then
+        if [[ $status != 0 ]]; then
+            podman logs --tail 60 "$dashboards" >&2 || status=1
+        fi
+        podman rm -f "$dashboards" >/dev/null || status=1
+    fi
+    if [[ -n $helper ]]; then
+        podman rm -f "$helper" >/dev/null || status=1
+    fi
+    if [[ -n $container ]]; then
+        if [[ $suspended == true ]]; then
+            podman kill --signal CONT "$container" >/dev/null || status=1
+        fi
+        if [[ $status != 0 ]]; then
+            podman logs --tail 60 "$container" >&2 || status=1
+        fi
+        podman stop -t 10 "$container" >/dev/null || status=1
+        podman rm "$container" >/dev/null || status=1
+    fi
+    for volume in "${volumes[@]}"; do
+        podman volume rm "$volume" >/dev/null || status=1
+    done
+    for secret in "${secrets[@]}"; do
+        podman secret rm "$secret" >/dev/null || status=1
+    done
+    # Only the exact mktemp-owned test directory is removed, never project data.
+    rm -rf -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$work/node" "$work/admin" "$work/security"
+
+make_certificates() {
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+        -subj /CN=ATLS-Search-Test-CA -addext basicConstraints=critical,CA:TRUE \
+        -keyout "$work/ca.key" -out "$work/ca.crt" || return
+    for name in node admin vector analyst; do
+        openssl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=atls-$name" \
+            -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
+            -addext extendedKeyUsage=serverAuth,clientAuth \
+            -keyout "$work/$name.key" -out "$work/$name.csr" || return
+        openssl x509 -req -sha256 -days 1 -in "$work/$name.csr" \
+            -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
+            -copy_extensions copy -out "$work/$name.crt" || return
+    done
+}
+if [[ $prepared_search == yes ]]; then
+    podman run --rm --pull=never --network none --read-only --cap-drop all \
+        --security-opt no-new-privileges --security-opt label=disable --userns=keep-id \
+        --volume "$work:/certs:rw" --volume "$project_dir/tests/host/search_bundle.py:/test.py:ro" \
+        --env ATLS_DISPOSABLE_SEARCH_TEST=yes --env PYTHONDONTWRITEBYTECODE=1 \
+        --env PYTHONPATH=/usr/share/atls/host --entrypoint /usr/bin/python3 \
+        localhost/atls-simple-foundation:dev-arm64 /test.py
+else
+    if ! make_certificates >"$work/openssl.log" 2>&1; then
+        tail -n 20 "$work/openssl.log" >&2
+        exit 1
+    fi
+fi
+# No service container receives the CA signing key or the admin private key.
+cp "$work/ca.crt" "$work/node.crt" "$work/node.key" "$work/node/"
+cp "$work/ca.crt" "$work/admin.crt" "$work/admin.key" "$work/admin/"
+prefix="atls-test-${work##*/}"
+for name in ca vector; do
+    secret="$prefix-$name-cert"
+    podman secret create "$secret" "$work/$name.crt" >/dev/null
+    secrets+=("$secret")
+done
+podman secret create "$prefix-vector-key" "$work/vector.key" >/dev/null
+secrets+=("$prefix-vector-key")
+search_volume=$(podman volume create)
+volumes+=("$search_volume")
+vector_volume=$(podman volume create --uid 65532 --gid 65532)
+volumes+=("$vector_volume")
+search_config="$project_dir/components/opensearch/opensearch.yml"
+if [[ $prepared_search == yes ]]; then
+    cp "$work/bundle/security/"*.yml "$work/security/"
+    search_config="$work/bundle/opensearch.yml"
+else
+    cp "$project_dir/components/opensearch/security/"*.yml "$work/security/"
+    for entry in internal_users:internalusers action_groups:actiongroups tenants:tenants nodes_dn:nodesdn; do
+        printf '_meta:\n  type: %s\n  config_version: 2\n' "${entry#*:}" \
+            >"$work/security/${entry%:*}.yml"
+    done
+    printf '_meta:\n  type: allowlist\n  config_version: 2\nconfig:\n  enabled: false\n' \
+        >"$work/security/allowlist.yml"
+    printf '_meta:\n  type: audit\n  config_version: 2\nconfig:\n  enabled: false\n' \
+        >"$work/security/audit.yml"
+fi
+
+container=$(podman run -d --pull=never --network none --memory 1536m \
+    --userns=keep-id:uid=1000,gid=1000 --security-opt label=disable \
+    --cap-drop all --security-opt no-new-privileges \
+    --env DISABLE_INSTALL_DEMO_CONFIG=true \
+    --env 'OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m' \
+    --volume "$search_config:/usr/share/opensearch/config/opensearch.yml:ro" \
+    --volume "$work/node:/usr/share/opensearch/config/tls:ro" \
+    --volume "$search_volume:/usr/share/opensearch/data" \
+    "$search_image")
+ready=false
+for attempt in {1..90}; do
+    if podman exec "$container" curl --silent --show-error --max-time 2 \
+        --cacert /usr/share/opensearch/config/tls/ca.crt \
+        https://localhost:9200/ >/dev/null 2>&1; then
+        ready=true
+        break
+    fi
+    [[ $(podman inspect --format '{{.State.Running}}' "$container") == true ]] || break
+    sleep 2
+done
+[[ $ready == true ]] || { echo "TLS OpenSearch did not become ready" >&2; exit 1; }
+
+run_helper() {
+    helper=$(podman create --pull=never --network "container:$container" \
+        --userns "container:$container" --user 1000:1000 \
+        --security-opt label=disable "$@")
+    podman start -a "$helper"
+    [[ $(podman inspect --format '{{.State.ExitCode}}' "$helper") == 0 ]] || return 1
+    podman rm "$helper" >/dev/null
+    helper=""
+}
+
+run_helper --memory 384m --env 'JAVA_OPTS=-Xms32m -Xmx128m' \
+    --volume "$work/admin:/admin:ro" --volume "$work/security:/bootstrap:ro" \
+    --entrypoint /usr/share/opensearch/plugins/opensearch-security/tools/securityadmin.sh \
+    "$search_image" -h localhost -p 9200 -cn atls-simple -cd /bootstrap \
+    -cacert /admin/ca.crt -cert /admin/admin.crt -key /admin/admin.key
+
+run_node() {
+    run_helper --memory 256m --env "PHASE=$1" --env "PREPARED_SEARCH=$prepared_search" \
+        --volume "$work:/certs:ro" \
+        --volume "$project_dir/components/opensearch:/component:ro" \
+        --volume "$project_dir/tests/opensearch:/tests:ro" \
+        "$node_image" node --test /tests/security.test.cjs
+}
+run_node setup
+
+run_vector() {
+    helper=$(podman create -i --pull=never --network "container:$container" \
+        --userns "container:$container" --user 65532:65532 --memory 256m \
+        --read-only --cap-drop all --cap-add NET_BIND_SERVICE \
+        --security-opt no-new-privileges --security-opt label=disable \
+        --secret "$prefix-ca-cert,type=mount,target=/run/atls/tls/ca.crt,uid=65532,gid=65532,mode=0400" \
+        --secret "$prefix-vector-cert,type=mount,target=/run/atls/tls/vector.crt,uid=65532,gid=65532,mode=0400" \
+        --secret "$prefix-vector-key,type=mount,target=/run/atls/tls/vector.key,uid=65532,gid=65532,mode=0400" \
+        --volume "$vector_volume:/var/lib/vector" \
+        --volume "$project_dir/components/vector:/component:ro" \
+        --volume "$project_dir/tests/vector:/tests:ro" \
+        "$vector_image" --graceful-shutdown-limit-secs 20 \
+        --config /component/envelope.yaml --config /component/search-sink.yaml \
+        --config /tests/stdin.yaml)
+    if [[ $1 == events ]]; then
+        printf '<34>1 2003-10-11T22:14:15.003Z host.example su 123 ID47 - login failed\ninvalid:\xff\n' |
+            podman start -a -i "$helper"
+    else
+        podman start -a -i "$helper" </dev/null
+    fi
+    [[ $(podman inspect --format '{{.State.ExitCode}}' "$helper") == 0 ]] || return 1
+    podman rm "$helper" >/dev/null
+    helper=""
+}
+run_vector events
+run_node verify
+
+# Suspend only this disposable Java process; Podman keeps its namespace available
+# to dependent test containers (unlike a cgroup-paused container).
+[[ $(podman exec "$container" cat /proc/1/comm) == java ]] || {
+    echo "Expected OpenSearch Java process as container PID 1" >&2
+    exit 1
+}
+podman kill --signal STOP "$container" >/dev/null
+suspended=true
+run_vector events
+podman kill --signal CONT "$container" >/dev/null
+suspended=false
+run_vector empty
+run_node verify-replay
+if [[ $test_dashboards == yes ]]; then
+    mkdir "$work/dashboards"
+    mkdir -p "$work/dashboard-admin/tls"
+    cp "$work/admin/ca.crt" "$work/admin/admin.crt" "$work/admin/admin.key" "$work/dashboard-admin/tls/"
+    cp "$work/ca.crt" "$work/dashboards/search-ca.crt"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+        -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+        -keyout "$work/dashboards/dashboard.key" -out "$work/dashboards/dashboard.crt" \
+        >"$work/dashboard-openssl.log" 2>&1 || {
+            echo "Could not generate the disposable Dashboards test certificate" >&2
+            exit 1
+        }
+    run_helper --memory 256m --env ATLS_DISPOSABLE_DASHBOARDS_TEST=yes \
+        --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/component \
+        --volume "$work:/certs:rw" --volume "$project_dir/components/host:/component:ro" \
+        --volume "$project_dir/tests/host/dashboards_security.py:/test.py:ro" \
+        --entrypoint /usr/bin/python3 localhost/atls-simple-foundation:dev-arm64 /test.py
+    run_dashboards_test() {
+        run_helper --memory 256m --env "PHASE=$1" \
+            --volume "$work:/certs:rw" \
+            --volume "$project_dir/tests/opensearch:/tests:ro" \
+            "$node_image" node --test /tests/dashboards.test.cjs
+    }
+    dashboards=$(podman run -d --pull=never --network "container:$container" \
+        --userns "container:$container" --user 1000:1000 --memory 1536m \
+        --cap-drop all --security-opt no-new-privileges --security-opt label=disable \
+        --volume "$work/dashboards:/run/atls:ro" \
+        --volume "$work/dashboards/dashboard-config.json:/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml:ro" \
+        "$dashboards_image")
+    run_dashboards_test ready
+    run_dashboards_test verify
+    echo "Isolated Dashboards HTTPS and role tests passed"
+fi
+if [[ $prepared_search == yes && $test_lifecycle == yes ]]; then
+    run_node lifecycle
+elif [[ $prepared_search == yes ]]; then
+    echo "Accelerated ISM lifecycle test explicitly skipped."
+fi
+echo "TLS OpenSearch, disk-buffer replay, and least-privilege role tests passed"

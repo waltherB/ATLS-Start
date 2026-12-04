@@ -1,0 +1,6 @@
+[customizations.kernel]
+append = "console=ttyAMA0,115200n8"
+
+[[customizations.filesystem]]
+mountpoint = "/"
+minsize = "80 GiB"

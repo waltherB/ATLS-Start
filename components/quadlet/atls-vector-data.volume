@@ -1,0 +1,12 @@
+[Unit]
+Description=ATLS Vector persistent buffers
+ConditionPathExists=/etc/atls/storage-ready
+RequiresMountsFor=/var/lib/atls/data/buffers
+
+[Volume]
+VolumeName=atls-vector-data
+UID=65532
+GID=65532
+Type=none
+Device=/var/lib/atls/data/buffers/data
+Options=bind

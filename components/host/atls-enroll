@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ $(id -u) == 0 && -t 0 ]] || {
+    echo "Enrollment must run as root on the VM's local console" >&2
+    exit 1
+}
+[[ ! -e /etc/atls/console-enrolled ]] || {
+    echo "Console enrollment is already complete" >&2
+    exit 1
+}
+umask 077
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+normalize_cidr() {
+    local address prefix a b c d octet value mask network
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] || return 1
+    address=${1%/*}
+    prefix=${1#*/}
+    IFS=. read -r a b c d <<< "$address"
+    for octet in "$a" "$b" "$c" "$d"; do
+        ((10#$octet <= 255)) || return 1
+    done
+    value=$(( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d ))
+    mask=$(( prefix == 0 ? 0 : (0xffffffff << (32 - prefix)) & 0xffffffff ))
+    network=$((value & mask))
+    printf '%d.%d.%d.%d/%d\n' "$((network >> 24))" "$(((network >> 16) & 255))" \
+        "$(((network >> 8) & 255))" "$((network & 255))" "$prefix"
+}
+
+printf '\nATLS Simple development enrollment\n'
+printf 'This creates atlsadmin. There is no shared/default password.\n'
+printf 'Cockpit uses your password; remote SSH requires your public key.\n\n'
+mapfile -t addresses < <(ip -o -4 address show scope global | awk '{print $4}')
+if [[ ${#addresses[@]} == 0 ]]; then
+    echo "No IPv4 address is available. Connect the VM to a DHCP network and reboot." >&2
+    exit 1
+fi
+printf 'Available management addresses:\n'
+printf '  %s\n' "${addresses[@]}"
+while true; do
+    read -r -p "Management IPv4 address [${addresses[0]%/*}]: " management_ip
+    management_ip=${management_ip:-${addresses[0]%/*}}
+    assigned=""
+    for address in "${addresses[@]}"; do
+        if [[ ${address%/*} == "$management_ip" ]]; then assigned=$address; break; fi
+    done
+    [[ -n $assigned ]] && break
+    echo "Choose one of the assigned addresses above." >&2
+done
+default_cidr=$(normalize_cidr "$assigned")
+while true; do
+    read -r -p "Trusted management IPv4 network [$default_cidr]: " cidr
+    if management_cidr=$(normalize_cidr "${cidr:-$default_cidr}"); then break; fi
+    echo "Enter an IPv4 CIDR such as 192.168.64.0/24." >&2
+done
+printf '\nOnly this network may reach SSH and Cockpit on %s.\n' "$management_ip"
+printf 'Paste your SSH public key on one line (Enter skips remote SSH access).\n'
+while true; do
+    read -r -p 'SSH public key: ' public_key
+    [[ -z $public_key ]] && break
+    printf '%s\n' "$public_key" >"$work/authorized_keys"
+    if [[ $public_key =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))[[:space:]] ]] &&
+        ssh-keygen -l -f "$work/authorized_keys"; then break; fi
+    echo "That is not a supported SSH public key. Do not paste a private key." >&2
+done
+if ! getent passwd atlsadmin >/dev/null; then
+    useradd --create-home --groups wheel --shell /bin/bash atlsadmin
+fi
+printf '\nSet the atlsadmin password for console, sudo, and Cockpit.\n'
+until passwd atlsadmin; do
+    echo "Password setup failed; try again or reboot to retry enrollment." >&2
+done
+if [[ -n $public_key ]]; then
+    install -d -m 0700 -o atlsadmin -g atlsadmin /home/atlsadmin/.ssh
+    install -m 0600 -o atlsadmin -g atlsadmin "$work/authorized_keys" \
+        /home/atlsadmin/.ssh/authorized_keys
+    restorecon -RF /home/atlsadmin/.ssh
+fi
+
+install -d -m 0700 /etc/atls
+install -d -m 0750 -g 65532 /etc/atls/cockpit /etc/atls/cockpit/ws-certs.d
+install -m 0644 /usr/share/atls/host/cockpit.conf /etc/atls/cockpit/cockpit.conf
+install -m 0644 /usr/share/atls/host/ssh_config /etc/atls/cockpit/ssh_config
+install -m 0644 /usr/lib/os-release /etc/atls/cockpit/os-release
+ssh-keygen -A
+awk '{print "127.0.0.1,localhost,::1 " $1 " " $2}' /etc/ssh/ssh_host_*_key.pub \
+    > /etc/atls/cockpit/ssh_known_hosts
+chmod 0644 /etc/atls/cockpit/ssh_known_hosts
+openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 30 \
+    -subj /CN=ATLS-Simple \
+    -addext "subjectAltName=IP:$management_ip,DNS:localhost" \
+    -keyout "$work/cockpit.key" -out "$work/cockpit.cert"
+install -m 0644 "$work/cockpit.cert" /etc/atls/cockpit/ws-certs.d/50-atls.cert
+install -m 0640 -g 65532 "$work/cockpit.key" /etc/atls/cockpit/ws-certs.d/50-atls.key
+printf '{"address":"%s"}\n' "$management_ip" | /usr/bin/python3 /usr/libexec/atls-setup register-cockpit-certificate
+
+cat >"$work/sshd.conf" <<EOF
+ListenAddress 127.0.0.1
+ListenAddress ::1
+ListenAddress $management_ip
+PermitRootLogin no
+AllowUsers atlsadmin
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+Match Address 127.0.0.1,::1
+    PasswordAuthentication yes
+Match all
+EOF
+install -m 0600 "$work/sshd.conf" /etc/ssh/sshd_config.d/00-atls.conf
+restorecon -RF /etc/ssh
+/usr/sbin/sshd -t
+cat >"$work/public.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<zone>
+  <short>ATLS management</short>
+  <service name="dhcpv6-client"/>
+  <rule family="ipv4">
+    <source address="$management_cidr"/>
+    <destination address="$management_ip"/>
+    <port port="22" protocol="tcp"/><accept/>
+  </rule>
+  <rule family="ipv4">
+    <source address="$management_cidr"/>
+    <destination address="$management_ip"/>
+    <port port="9090" protocol="tcp"/><accept/>
+  </rule>
+</zone>
+EOF
+install -d -m 0755 /etc/firewalld/zones
+install -m 0644 "$work/public.xml" /etc/firewalld/zones/public.xml
+firewall-offline-cmd --check-config
+firewall-cmd --set-default-zone=public
+firewall-cmd --reload
+install -d -m 0755 /etc/containers/systemd/atls-cockpit.container.d
+printf '[Container]\nExec=/container/label-run --address %s --port 9090\n' "$management_ip" \
+    > /etc/containers/systemd/atls-cockpit.container.d/10-listen.conf
+systemctl daemon-reload
+systemctl enable sshd.service
+install -d -m 0755 /etc/issue.d
+printf '\nATLS development: https://%s:9090/ (user atlsadmin)\n\n' "$management_ip" \
+    > /etc/issue.d/atls.issue
+touch /etc/atls/console-enrolled
+systemctl --no-block start sshd.service atls-cockpit.service atls-certificates-renew.timer
+printf '\nEnrollment complete. Cockpit is starting: https://%s:9090/\n' "$management_ip"
+printf 'Username: atlsadmin; password: the one you just set.\n'
+printf 'Remote SSH: atlsadmin with your enrolled public key (not password).\n'
+printf 'Cockpit uses a persistent self-signed certificate. Verify this fingerprint:\n'
+openssl x509 -in /etc/atls/cockpit/ws-certs.d/50-atls.cert -noout -fingerprint -sha256
+printf 'This is a login/status preview, not a functional log appliance.\n'

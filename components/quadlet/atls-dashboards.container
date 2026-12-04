@@ -1,0 +1,32 @@
+[Unit]
+Description=ATLS OpenSearch Dashboards (ARM64 development)
+ConditionArchitecture=arm64
+ConditionPathExists=/etc/atls/runtime-ready
+ConditionPathExists=/etc/atls/dashboards/ready
+After=atls-runtime.service atls-opensearch.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Container]
+Image=b6c08f4209d0c86f1165e6965c51e8f2193a9c88592f677f74ffecb1681da532
+Pull=never
+Network=host
+User=1000
+Group=1000
+DropCapability=all
+NoNewPrivileges=true
+Secret=atls-dashboards-config,type=mount,target=/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml,uid=1000,gid=1000,mode=0400
+Secret=atls-dashboards-cert,type=mount,target=/run/atls/dashboard.crt,uid=1000,gid=1000,mode=0400
+Secret=atls-dashboards-key,type=mount,target=/run/atls/dashboard.key,uid=1000,gid=1000,mode=0400
+Secret=atls-search-ca,type=mount,target=/run/atls/search-ca.crt,uid=1000,gid=1000,mode=0400
+LogDriver=journald
+
+[Service]
+ExecCondition=/usr/bin/python3 /usr/libexec/atls-setup check-storage
+ExecCondition=/usr/bin/systemctl is-active --quiet atls-opensearch.service
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=30
+MemoryMax=1536M
+

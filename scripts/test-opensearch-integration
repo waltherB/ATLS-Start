@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+search_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a"
+vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+
+command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
+command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+[[ $(id -u) != 0 ]] || { echo "Run the integration test with rootless Podman" >&2; exit 1; }
+[[ $(podman info --format '{{.Host.Arch}}') == arm64 ]] || {
+    echo "This test currently requires an ARM64 Podman host" >&2
+    exit 1
+}
+for image in "$search_image" "$vector_image"; do
+    podman image exists "$image" || {
+        printf 'Pull the pinned test image first: podman pull %s\n' "$image" >&2
+        exit 1
+    }
+done
+
+# No host ports, data volumes, or customer data. Security is disabled only in
+# this network-isolated compatibility test, never in the appliance configuration.
+container=$(podman run -d --rm --pull=never --network none --memory 1536m \
+    --env discovery.type=single-node \
+    --env DISABLE_SECURITY_PLUGIN=true \
+    --env 'OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m' "$search_image")
+cleanup() {
+    if ! podman stop -t 10 "$container" >/dev/null; then
+        echo "Failed to stop OpenSearch test container $container" >&2
+    fi
+}
+trap cleanup EXIT
+
+ready=false
+for attempt in {1..90}; do
+    if podman exec "$container" curl --fail --silent --max-time 2 \
+        http://127.0.0.1:9200/ >/dev/null; then
+        ready=true
+        break
+    fi
+    sleep 2
+done
+if [[ $ready != true ]]; then
+    echo "Isolated OpenSearch did not become ready" >&2
+    podman logs "$container" >&2
+    exit 1
+fi
+
+printf '<34>1 2003-10-11T22:14:15.003Z host.example su 123 ID47 - login failed\ninvalid:\xff\n' |
+    podman run --rm -i --pull=never --network "container:$container" \
+        --security-opt label=disable \
+        --volume "$project_dir/components/vector:/component:ro" \
+        --volume "$project_dir/tests/vector:/tests:ro" \
+        "$vector_image" --config /component/envelope.yaml \
+        --config /tests/stdin.yaml \
+        --config /tests/opensearch-pipeline.yaml
+
+podman exec "$container" curl --fail --silent --show-error -X POST \
+    http://127.0.0.1:9200/atls-integration-test/_refresh >/dev/null
+podman exec "$container" curl --fail --silent --show-error \
+    http://127.0.0.1:9200/atls-integration-test/_search |
+    jq -e '.hits.total.value == 2 and
+        ([.hits.hits[]._source | select(
+          .parse_status == "parsed" and .syslog.message == "login failed" and
+          .original_payload_base64 ==
+            "PDM0PjEgMjAwMy0xMC0xMVQyMjoxNDoxNS4wMDNaIGhvc3QuZXhhbXBsZSBzdSAxMjMgSUQ0NyAtIGxvZ2luIGZhaWxlZA=="
+        )] | length) == 1 and
+        ([.hits.hits[]._source | select(
+          .parse_status == "unparsed" and
+          .original_payload_base64 == "aW52YWxpZDr/"
+        )] | length) == 1' \
+        >/dev/null
+echo "Vector-to-OpenSearch synthetic integration test passed"

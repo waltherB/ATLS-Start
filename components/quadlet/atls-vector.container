@@ -1,0 +1,37 @@
+[Unit]
+Description=ATLS Vector ingest (ARM64 development)
+ConditionArchitecture=arm64
+ConditionPathExists=/etc/atls/enrolled
+ConditionPathExists=/etc/atls/vector/ready
+ConditionPathExists=/etc/atls/vector/envelope.yaml
+ConditionPathExists=/etc/atls/vector/search-sink.yaml
+Wants=atls-opensearch.service
+After=atls-opensearch.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Container]
+Image=dad0f53c7dbd8585a6cb815ac1700119bb362e3dc47087064b82ca5f1c51eaee
+Pull=never
+Network=host
+User=65532
+Group=65532
+DropCapability=all
+AddCapability=NET_BIND_SERVICE
+NoNewPrivileges=true
+ReadOnly=true
+Volume=/etc/atls/vector:/etc/vector:ro,Z
+Volume=atls-vector-data.volume:/var/lib/vector:Z
+Secret=atls-search-ca,type=mount,target=/run/atls/tls/ca.crt,uid=65532,gid=65532,mode=0400
+Secret=atls-vector-cert,type=mount,target=/run/atls/tls/vector.crt,uid=65532,gid=65532,mode=0400
+Secret=atls-vector-key,type=mount,target=/run/atls/tls/vector.key,uid=65532,gid=65532,mode=0400
+Exec=--config-dir /etc/vector --graceful-shutdown-limit-secs 60
+LogDriver=journald
+
+[Service]
+ExecCondition=/usr/bin/python3 /usr/libexec/atls-setup check-storage
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=90
+TimeoutStopSec=90
+MemoryMax=512M

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+image="registry.redhat.io/rhel10/rhel-bootc@sha256:fb2022bcbbaab5b3568ec64f43e7340f849676dc284c00c722a21e3e420bfe34"
+command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
+[[ $(id -u) != 0 ]] || { echo "Run the setup tests with rootless Podman" >&2; exit 1; }
+podman image exists "$image" || {
+    printf 'Pull the pinned RHEL test image first: podman pull %s\n' "$image" >&2
+    exit 1
+}
+podman run --rm --pull=never --network none --read-only --cap-drop all \
+    --security-opt no-new-privileges --security-opt label=disable \
+    --volume "$project_dir/components/host:/project/components/host:ro" \
+    --volume "$project_dir/tests/host:/tests:ro" \
+    --env PYTHONPATH=/project --env PYTHONDONTWRITEBYTECODE=1 \
+    --entrypoint /usr/bin/python3 "$image" -m unittest discover -s /tests -v

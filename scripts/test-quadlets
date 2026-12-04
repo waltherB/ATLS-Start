@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+generator=/usr/lib/systemd/system-generators/podman-system-generator
+[[ -x $generator ]] || { echo "The RHEL Podman Quadlet generator is required" >&2; exit 1; }
+command -v systemd-analyze >/dev/null || { echo "systemd-analyze is required" >&2; exit 1; }
+work=$(mktemp -d)
+cleanup() {
+    status=$?
+    trap - EXIT
+    rm -rf -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+mkdir "$work/generated"
+cp "$project_dir/components/host/atls-cockpit-image.service" "$work/generated/"
+cp "$project_dir/components/host/atls-runtime.service" \
+    "$project_dir/components/host/atls-dashboards-start.service" \
+    "$project_dir/components/host/atls-guardrails.service" \
+    "$project_dir/components/host/atls-guardrails.timer" "$work/generated/"
+# Firewalld is installed in the appliance, not necessarily on a minimal builder.
+printf '[Service]\nExecStart=/usr/bin/true\n' >"$work/generated/firewalld.service"
+
+QUADLET_UNIT_DIRS="$project_dir/components/quadlet" \
+    "$generator" --no-kmsg-log "$work/generated"
+
+for unit in atls-vector atls-opensearch; do
+    generated="$work/generated/$unit.service"
+    [[ -s $generated ]] || { echo "Quadlet did not generate $unit.service" >&2; exit 1; }
+    grep -q '^ConditionPathExists=/etc/atls/enrolled$' "$generated"
+    grep -q -- '--pull[= ]never' "$generated"
+    grep -q -- '--network[= ]host' "$generated"
+    if grep -q 'WantedBy=' "$generated"; then
+        echo "$unit must not start automatically before enrollment is implemented" >&2
+        exit 1
+    fi
+done
+grep -q -- '--secret.*atls-vector-key' "$work/generated/atls-vector.service"
+if grep -q 'atls-syslog-server-key' "$work/generated/atls-vector.service"; then
+    echo "Disabled TLS ingest must not require a server key" >&2
+    exit 1
+fi
+grep -q 'Wants=.*atls-opensearch.service' "$work/generated/atls-vector.service"
+if grep -q '^Requires=.*atls-opensearch.service' "$work/generated/atls-vector.service"; then
+    echo "Vector must remain available to buffer during search outages" >&2
+    exit 1
+fi
+
+SYSTEMD_UNIT_PATH="$work/generated:" systemd-analyze verify \
+    "$work/generated/atls-vector.service" "$work/generated/atls-opensearch.service" \
+    "$work/generated/atls-runtime.service" "$work/generated/atls-guardrails.service" \
+    "$work/generated/atls-guardrails.timer"
+grep -q '^ConditionPathExists=/etc/atls/console-enrolled$' "$work/generated/atls-cockpit.service"
+grep -q 'WantedBy=multi-user.target' "$work/generated/atls-cockpit.service"
+grep -q -- '--user[= ]65532:65532' "$work/generated/atls-cockpit.service"
+grep -q '^ConditionPathExists=/etc/atls/dashboards/ready$' "$work/generated/atls-dashboards.service"
+grep -q '^ConditionPathExists=/etc/atls/runtime-ready$' "$work/generated/atls-dashboards.service"
+if grep -q 'WantedBy=' "$work/generated/atls-dashboards.service"; then
+    echo "Dashboards must start at boot only through the verified startup service" >&2
+    exit 1
+fi
+grep -q '^Requires=atls-runtime.service$' "$work/generated/atls-dashboards-start.service"
+grep -q '^After=atls-runtime.service$' "$work/generated/atls-dashboards-start.service"
+grep -q 'atls-setup start-dashboards' "$work/generated/atls-dashboards-start.service"
+grep -q -- '--pull[= ]never' "$work/generated/atls-dashboards.service"
+grep -q -- '--secret.*atls-dashboards-key' "$work/generated/atls-dashboards.service"
+SYSTEMD_UNIT_PATH="$work/generated:" systemd-analyze verify \
+    "$work/generated/atls-dashboards.service" "$work/generated/atls-dashboards-start.service"
+cp -R "$project_dir/components/quadlet" "$work/with-tls"
+mkdir "$work/with-tls/atls-vector.container.d" "$work/tls-generated"
+cp "$project_dir/components/host/atls-cockpit-image.service" "$work/tls-generated/"
+cp "$project_dir/components/vector/syslog-tls.container.conf" \
+    "$work/with-tls/atls-vector.container.d/50-syslog-tls.conf"
+QUADLET_UNIT_DIRS="$work/with-tls" \
+    "$generator" --no-kmsg-log "$work/tls-generated"
+grep -q -- '--secret.*atls-syslog-server-key' "$work/tls-generated/atls-vector.service"
+grep -q -- '--secret.*atls-syslog-ca' "$work/tls-generated/atls-vector.service"
+SYSTEMD_UNIT_PATH="$work/tls-generated:" systemd-analyze verify \
+    "$work/tls-generated/atls-vector.service" "$work/tls-generated/atls-opensearch.service"
+echo "Core Quadlet generation, enrollment gates, dependencies, and systemd validation passed"

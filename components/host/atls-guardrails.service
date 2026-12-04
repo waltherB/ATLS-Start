@@ -1,0 +1,9 @@
+[Unit]
+Description=ATLS disk admission guardrails
+ConditionPathExists=/etc/atls/runtime-ready
+After=atls-runtime.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/libexec/atls-setup guard-runtime
+TimeoutStartSec=180

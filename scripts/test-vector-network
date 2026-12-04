@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+node_image="docker.io/library/node@sha256:dbfc182a6fa77abdfded8170166d26879e4ed30401683c2e46f1acd5ba55805d"
+command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
+[[ $(id -u) != 0 ]] || { echo "Run the network tests with rootless Podman" >&2; exit 1; }
+[[ $(podman info --format '{{.Host.Arch}}') == arm64 ]] || {
+    echo "This test currently requires an ARM64 Podman host" >&2
+    exit 1
+}
+for image in "$vector_image" "$node_image"; do
+    podman image exists "$image" || {
+        printf 'Pull the pinned test image first: podman pull %s\n' "$image" >&2
+        exit 1
+    }
+done
+
+umask 077
+work=$(mktemp -d)
+container=""
+client=""
+cleanup() {
+    status=$?
+    trap - EXIT
+    if [[ -n $client ]]; then
+        podman rm -f "$client" >/dev/null || status=1
+    fi
+    if [[ -n $container ]]; then
+        if [[ $status != 0 ]]; then
+            podman logs --tail 40 "$container" >&2 || status=1
+        fi
+        podman rm -f "$container" >/dev/null || status=1
+    fi
+    rm -f -- "$work/events.jsonl" "$work/vector.log"
+    rmdir -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+container=$(podman run -d --pull=never --network none --memory 256m \
+    --userns=keep-id:uid=65532,gid=65532 --user 65532:65532 \
+    --read-only --cap-drop all --cap-add NET_BIND_SERVICE \
+    --security-opt no-new-privileges --security-opt label=disable \
+    --volume "$project_dir/components/vector:/component:ro" \
+    --volume "$project_dir/tests/vector:/tests:ro" \
+    --volume "$work:/output:rw" \
+    "$vector_image" --internal-log-rate-limit 0 \
+    --config /component/envelope.yaml --config /component/syslog-tcp.yaml \
+    --config /component/syslog-udp.yaml --config /tests/tls-output.yaml)
+client=$(podman create --pull=never --network "container:$container" --memory 256m \
+    --userns "container:$container" --user 65532:65532 \
+    --security-opt label=disable \
+    --volume "$project_dir/tests/vector:/tests:ro" \
+    --volume "$work:/output:ro" \
+    "$node_image" node --test /tests/network.test.cjs)
+podman start -a "$client"
+[[ $(podman inspect --format '{{.State.ExitCode}}' "$client") == 0 ]] || exit 1
+podman logs "$container" >"$work/vector.log" 2>&1
+grep -q 'Frame length limit exceeded' "$work/vector.log"
+echo "TCP/UDP 514 framing, payload, transport identity, and TCP size-limit tests passed"

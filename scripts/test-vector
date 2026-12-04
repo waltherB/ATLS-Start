@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+
+command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
+command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+[[ $(id -u) != 0 ]] || { echo "Run the Vector tests with rootless Podman" >&2; exit 1; }
+[[ $(podman info --format '{{.Host.Arch}}') == arm64 ]] || {
+    echo "This test currently requires an ARM64 Podman host" >&2
+    exit 1
+}
+podman image exists "$image" || {
+    printf 'Pull the pinned test image first: podman pull %s\n' "$image" >&2
+    exit 1
+}
+
+run_vector() {
+    podman run --rm -i --pull=never --network none --security-opt label=disable \
+        --volume "$project_dir/components/vector:/component:ro" \
+        --volume "$project_dir/tests/vector:/tests:ro" \
+        "$image" "$@"
+}
+
+run_vector test /component/envelope.yaml /tests/stdin.yaml /tests/test-pipeline.yaml
+
+output=$(printf 'invalid:\377\n' | run_vector \
+    --config /component/envelope.yaml --config /tests/stdin.yaml \
+    --config /tests/test-pipeline.yaml)
+[[ -n $output ]] || { echo "Vector emitted no test event" >&2; exit 1; }
+printf '%s\n' "$output" | jq -e -s \
+    'length == 1 and .[0].original_payload_base64 == "aW52YWxpZDr/" and .[0].parse_status == "unparsed"' \
+    >/dev/null
+echo "Vector binary payload test passed"

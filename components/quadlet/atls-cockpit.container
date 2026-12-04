@@ -1,0 +1,37 @@
+[Unit]
+Description=ATLS Cockpit console-enrolled development access
+ConditionArchitecture=arm64
+ConditionPathExists=/etc/atls/console-enrolled
+Requires=atls-cockpit-image.service sshd.service
+After=atls-cockpit-image.service sshd.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Container]
+Image=74d7df2bde914d1bfcca8b8e1ffdf8fccc29fe020192ac7c4873bf99381751a5
+Pull=never
+Network=host
+User=65532
+Group=65532
+PodmanArgs=--passwd-entry=atls-cockpit:x:65532:65532:ATLS-Cockpit:/run:/sbin/nologin
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/run:rw,nosuid,nodev,mode=1777
+Volume=/etc/atls/cockpit:/etc/cockpit:ro,Z
+Volume=/etc/atls/cockpit/os-release:/etc/os-release:ro
+Volume=/etc/atls/cockpit/ssh_config:/etc/ssh/ssh_config:ro
+Environment=COCKPIT_SSH_KNOWN_HOSTS_FILE=/etc/cockpit/ssh_known_hosts
+Environment=HOME=/run
+Exec=/container/label-run --address 127.0.0.1 --port 9090
+LogDriver=journald
+
+[Service]
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=30
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

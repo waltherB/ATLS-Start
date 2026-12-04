@@ -1,0 +1,93 @@
+#!/usr/bin/expect -f
+set timeout 900
+if {[llength $argv] != 1 || ![file isfile [lindex $argv 0]]} {
+    puts stderr "Usage: expect tests/storage-provision.exp PRIVATE-STORAGE-TEST-IMAGE.qcow2"
+    exit 2
+}
+set image [file normalize [lindex $argv 0]]
+set work [exec mktemp -d]
+set qemu_pid ""
+set result_code [catch {
+    exec qemu-img create -q -f qcow2 -F qcow2 -b $image $work/os.qcow2
+    exec qemu-img create -q -f qcow2 $work/data.qcow2 1100000000000
+    file copy /opt/homebrew/share/qemu/edk2-arm-vars.fd $work/vars.fd
+    set phases {FIRST REBOOT MISSING}
+    if {[info exists env(ATLS_DISPOSABLE_DASHBOARDS_TEST)] && $env(ATLS_DISPOSABLE_DASHBOARDS_TEST) eq "yes"} {
+        set phases {FIRST MISSING}
+    }
+    foreach phase $phases {
+        set disk [list]
+        set trace [list]
+        if {[info exists env(ATLS_TEST_QEMU_TRACE)] && $env(ATLS_TEST_QEMU_TRACE) eq "yes"} {
+            set trace [list -trace qemu_system_shutdown_request -trace qemu_system_powerdown_request \
+                -trace runstate_set -trace qmp_enter_quit]
+        }
+        if {$phase ne "MISSING"} {
+            set disk [list -drive if=none,id=data,format=qcow2,file=$work/data.qcow2 \
+                -device virtio-blk-pci,drive=data,serial=ATLS-STORAGE-TEST]
+        }
+        spawn -noecho qemu-system-aarch64 -machine virt,accel=hvf -cpu host -smp 4 -m 16384 \
+            -drive if=pflash,format=raw,readonly=on,file=/opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+            -drive if=pflash,format=raw,file=$work/vars.fd \
+            -drive if=none,id=os,format=qcow2,file=$work/os.qcow2 \
+            -device virtio-blk-pci,drive=os,serial=ATLS-TEST-OS {*}$disk \
+            -device virtio-gpu-pci -netdev user,id=net,restrict=on \
+            -device virtio-net-pci,netdev=net {*}$trace -nographic
+        set qemu_pid [exp_pid]
+        if {[info exists env(ATLS_TEST_QEMU_DTRACE_LOG)] && $env(ATLS_TEST_QEMU_DTRACE_LOG) ne ""} {
+            exec sudo -A dtrace -q -n {pid$target::exit:entry { printf("QEMU exit status %d\n", arg0); ustack(30); }} \
+                -p $qemu_pid > $env(ATLS_TEST_QEMU_DTRACE_LOG) 2>@1 &
+        }
+        expect {
+            "STORAGE-VM-$phase-PASSED" {}
+            "Traceback (most recent call last):" {
+                expect -timeout 3 timeout {}
+                error "Storage integration failed during $phase"
+            }
+            timeout { error "Timed out during storage integration $phase" }
+            eof {
+                set status [wait]
+                set qemu_pid ""
+                error "VM exited without passing storage integration $phase: $status"
+            }
+        }
+        if {$phase eq "FIRST" && [info exists env(ATLS_DISPOSABLE_DASHBOARDS_TEST)] &&
+            $env(ATLS_DISPOSABLE_DASHBOARDS_TEST) eq "yes"} {
+            foreach reboot_phase {REBOOT INTERRUPTED} {
+                expect {
+                    "STORAGE-VM-$reboot_phase-PASSED" {}
+                    "Traceback (most recent call last):" {
+                        expect -timeout 3 timeout {}
+                        error "Storage integration failed during $reboot_phase"
+                    }
+                    timeout { error "Timed out during storage integration $reboot_phase" }
+                    eof {
+                        set status [wait]
+                        set qemu_pid ""
+                        error "VM exited without passing storage integration $reboot_phase: $status"
+                    }
+                }
+            }
+        }
+        expect {
+            eof {}
+            timeout { error "Storage test VM did not shut down after $phase" }
+        }
+        wait
+        set qemu_pid ""
+    }
+    exec qemu-img check $work/os.qcow2
+    exec qemu-img check $work/data.qcow2
+} result]
+if {$qemu_pid ne ""} {
+    if {[catch {exec kill -TERM $qemu_pid; close; wait} cleanup_error]} {
+        puts stderr "Could not stop test VM: $cleanup_error"
+        set result_code 1
+    }
+}
+file delete -force $work
+if {$result_code != 0} {
+    puts stderr $result
+    exit 1
+}
+puts "Real disk provisioning, hard-quota rejection, reboot persistence, and missing-disk isolation passed"

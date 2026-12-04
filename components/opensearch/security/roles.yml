@@ -1,0 +1,25 @@
+_meta:
+  type: roles
+  config_version: 2
+
+atls_ingest:
+  cluster_permissions:
+    - cluster:monitor/health
+    # Bulk has a cluster-level gate as well as per-index action checks.
+    - indices:data/write/bulk
+  index_permissions:
+    - index_patterns:
+        - atls-logs-*
+      allowed_actions:
+        - indices:data/write/bulk*
+        - indices:data/write/index
+        - indices:data/write/create
+
+atls_analyst:
+  index_permissions:
+    - index_patterns:
+        - atls-logs-*
+      allowed_actions:
+        - indices:data/read/search*
+        - indices:data/read/msearch*
+        - indices:data/read/get*

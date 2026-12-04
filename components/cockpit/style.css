@@ -1,0 +1,45 @@
+body {
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+  margin: 2rem;
+}
+
+table {
+  border-collapse: collapse;
+  margin-top: 1rem;
+}
+
+th, td {
+  border-bottom: 1px solid #ccc;
+  padding: 0.5rem 1.5rem 0.5rem 0;
+  text-align: left;
+}
+
+fieldset {
+  min-width: 0;
+  max-width: 55rem;
+  margin-top: 1rem;
+}
+
+fieldset > label, fieldset > select, fieldset > input {
+  display: block;
+  margin-top: 0.75rem;
+}
+
+select, input[type="text"], input[type="number"], input[type="password"] {
+  max-width: 100%;
+  padding: 0.4rem;
+}
+
+dt {
+  font-weight: bold;
+}
+
+dd {
+  margin: 0 0 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+[role="alert"] {
+  color: #b00;
+}

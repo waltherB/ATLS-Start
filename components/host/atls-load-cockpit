@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+image=74d7df2bde914d1bfcca8b8e1ffdf8fccc29fe020192ac7c4873bf99381751a5
+if ! podman image exists "$image"; then
+    podman load --input /usr/share/atls/images/cockpit-arm64.oci
+fi
+podman image exists "$image" || {
+    echo "The bundled Cockpit image does not have the expected pinned image ID" >&2
+    exit 1
+}

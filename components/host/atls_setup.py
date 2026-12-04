@@ -1,0 +1,1769 @@
+#!/usr/bin/python3
+import ipaddress
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import urllib.error
+import urllib.request
+import socket
+from datetime import datetime, timezone
+from dataclasses import asdict, dataclass
+from typing import TypedDict
+
+if __package__:
+    from . import atls_dashboards, atls_search
+else:
+    import atls_dashboards
+    import atls_search
+
+
+GIB = 1024**3
+GB = 1000**3
+EXTENT = 4 * 1024**2
+STATE = Path("/var/lib/atls/setup/storage.json")
+FSTAB = Path("/etc/fstab")
+DATA = Path("/var/lib/atls/data")
+VG = "atls_data"
+SEARCH_STATE = Path("/var/lib/atls/setup/search.json")
+SEARCH = Path("/var/lib/atls/setup/search")
+SEARCH_ASSETS = Path("/usr/share/atls/opensearch")
+RUNTIME_STATE = Path("/var/lib/atls/setup/runtime.json")
+DASHBOARDS_STATE = Path("/var/lib/atls/setup/dashboards.json")
+DASHBOARDS_CERT = Path("/var/lib/atls/setup/dashboards.crt")
+DASHBOARDS_KEY = Path("/var/lib/atls/setup/dashboards.key")
+CERTIFICATES_STATE = Path("/var/lib/atls/setup/certificates.json")
+COCKPIT_CERT = Path("/etc/atls/cockpit/ws-certs.d/50-atls.cert")
+COCKPIT_KEY = Path("/etc/atls/cockpit/ws-certs.d/50-atls.key")
+MANAGEMENT_ZONE = Path("/etc/firewalld/zones/public.xml")
+ETC = Path("/etc/atls")
+VECTOR_ASSETS = Path("/usr/share/atls/vector")
+IMAGES = {
+    "opensearch": "6363ec24ee7f784c1702b5c2f35700807d414de34c55c9f7a90e427f8f326c61",
+    "vector": "dad0f53c7dbd8585a6cb815ac1700119bb362e3dc47087064b82ca5f1c51eaee",
+}
+SECRETS = {
+    "atls-search-ca": "ca.crt", "atls-search-node-cert": "node.crt",
+    "atls-search-node-key": "node.key", "atls-vector-cert": "vector.crt",
+    "atls-vector-key": "vector.key",
+}
+DASHBOARDS_IMAGE = "b6c08f4209d0c86f1165e6965c51e8f2193a9c88592f677f74ffecb1681da532"
+DASHBOARDS_SECRETS = ("atls-dashboards-config", "atls-dashboards-cert", "atls-dashboards-key")
+CERTIFICATE_VALID_DAYS = 30
+CERTIFICATE_RENEW_BEFORE = 7 * 24 * 60 * 60
+
+
+class SetupError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Profile:
+    cpu_count: int
+    memory_gib: int
+    retention_days: int
+    raw_gb_day: int
+    search_gb: int
+    archive_gb: int
+    buffer_gb: int
+    reserve_gb: int
+
+
+PROFILES = {
+    "small": Profile(4, 16, 7, 10, 250, 500, 100, 150),
+    "medium": Profile(8, 32, 14, 50, 2000, 2500, 500, 1000),
+    "large": Profile(16, 64, 14, 200, 8000, 10000, 2000, 4000),
+}
+
+
+class Disk(TypedDict):
+    path: str
+    size_bytes: int
+    serial: str
+    blockers: list[str]
+    major_minor: str
+    diskseq: str
+
+
+class Inventory(TypedDict):
+    cpu_count: int
+    memory_bytes: int
+    os_free_bytes: int
+    disks: list[Disk]
+    ingest_addresses: list[str]
+    boot_id: str
+
+
+class Configuration(TypedDict):
+    profile: str
+    data_disk: str
+    retention_days: int
+    tcp514: bool
+    udp514: bool
+    ingest_address: str
+    trusted_ingest_cidr: str
+
+
+def mapping(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise SetupError(f"{label} must be a JSON object")
+    return {key: item for key, item in value.items()}
+
+
+def run_json(args: list[str]) -> object:
+    return json.loads(command(args, timeout=15))
+
+
+def command(args: list[str], timeout: int = 180) -> str:
+    try:
+        result = subprocess.run(
+            args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            check=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"},
+        )
+    except subprocess.CalledProcessError as error:
+        raise SetupError(f"{args[0]} failed: {error.stderr.strip()}") from error
+    except subprocess.TimeoutExpired as error:
+        raise SetupError(f"{args[0]} timed out") from error
+    return result.stdout
+
+
+def disks_from_json(value: object) -> list[Disk]:
+    disks: list[Disk] = []
+
+    def walk(nodes: object) -> None:
+        if not isinstance(nodes, list):
+            raise SetupError("lsblk returned an invalid device list")
+        for value in nodes:
+            node = mapping(value, "Block device")
+            if not isinstance(node.get("type"), str):
+                raise SetupError("lsblk returned an unknown device type")
+            children = node.get("children", [])
+            if not isinstance(children, list):
+                raise SetupError("lsblk returned invalid child devices")
+            if node.get("type") == "disk":
+                path, size, serial = node.get("path"), node.get("size"), node.get("serial")
+                major_minor = node.get("maj:min")
+                mountpoints = node.get("mountpoints")
+                if (not isinstance(path, str) or not path.startswith("/dev/") or
+                        type(size) is not int or size <= 0 or
+                        not isinstance(node.get("ro"), bool) or
+                        not isinstance(node.get("rm"), bool) or
+                        not isinstance(mountpoints, list) or
+                        not all(point is None or isinstance(point, str) for point in mountpoints) or
+                        "fstype" not in node or
+                        not (node["fstype"] is None or isinstance(node["fstype"], str)) or
+                        not isinstance(major_minor, str) or not re.fullmatch(r"[0-9]+:[0-9]+", major_minor) or
+                        not (serial is None or isinstance(serial, str))):
+                    raise SetupError("lsblk returned incomplete disk metadata")
+                blockers = []
+                if node["ro"]:
+                    blockers.append("Disk is read-only")
+                if node["rm"]:
+                    blockers.append("Disk is removable")
+                if children:
+                    blockers.append("Disk contains partitions or mapped devices")
+                if node.get("fstype"):
+                    blockers.append("Disk contains a filesystem or storage signature")
+                if any(point is not None for point in mountpoints):
+                    blockers.append("Disk is mounted or in use as swap")
+                disks.append(Disk(
+                    path=path, size_bytes=size, serial=serial or "", blockers=blockers,
+                    major_minor=major_minor, diskseq="",
+                ))
+            walk(children)
+
+    walk(mapping(value, "lsblk output").get("blockdevices"))
+    paths = [disk["path"] for disk in disks]
+    if len(set(paths)) != len(paths):
+        raise SetupError("Ambiguous duplicate disks in lsblk output")
+    return disks
+
+
+def inventory() -> Inventory:
+    disks = disks_from_json(run_json([
+        "/usr/bin/lsblk", "--json", "--tree", "--bytes",
+        "--output", "PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS,RO,RM,SERIAL,MAJ:MIN",
+    ]))
+    for disk in disks:
+        disk["diskseq"] = Path(f"/sys/dev/block/{disk['major_minor']}/diskseq").read_text().strip()
+        if not disk["diskseq"].isdigit():
+            raise SetupError("Could not establish disk generation identity")
+    addresses = []
+    interfaces = run_json(["/usr/sbin/ip", "-json", "-4", "address", "show", "up"])
+    if not isinstance(interfaces, list):
+        raise SetupError("ip returned an invalid interface list")
+    for value in interfaces:
+        interface = mapping(value, "Interface")
+        entries = interface.get("addr_info")
+        if not isinstance(entries, list):
+            raise SetupError("ip returned incomplete interface metadata")
+        for value in entries:
+            address = mapping(value, "Interface address")
+            if address.get("scope") == "global":
+                local = address.get("local")
+                if not isinstance(local, str):
+                    raise SetupError("ip returned an invalid IPv4 address")
+                ip = ipaddress.IPv4Address(local)
+                if not (ip.is_loopback or ip.is_unspecified or ip.is_multicast):
+                    addresses.append(str(ip))
+    memory = re.search(r"^MemTotal:\s+([0-9]+)\s+kB$", Path("/proc/meminfo").read_text(), re.M)
+    cpu_count = os.cpu_count()
+    if memory is None or cpu_count is None:
+        raise SetupError("Could not determine host CPU or memory capacity")
+    space = os.statvfs("/var")
+    return Inventory(
+        cpu_count=cpu_count, memory_bytes=int(memory[1]) * 1024,
+        os_free_bytes=space.f_bavail * space.f_frsize,
+        disks=disks, ingest_addresses=sorted(set(addresses)),
+        boot_id=str(uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())),
+    )
+
+
+def configuration(value: object) -> Configuration:
+    request = mapping(value, "Configuration")
+    if set(request) != set(Configuration.__annotations__):
+        raise SetupError("Configuration has missing or unknown fields")
+    profile, disk = request["profile"], request["data_disk"]
+    retention = request["retention_days"]
+    if not isinstance(profile, str) or profile not in PROFILES:
+        raise SetupError("Select a supported sizing profile")
+    if not isinstance(disk, str) or not disk.startswith("/dev/"):
+        raise SetupError("Select a dedicated data disk")
+    if type(retention) is not int or not 1 <= retention <= 3650:
+        raise SetupError("Retention must be a whole number from 1 to 3650 days")
+    tcp, udp = request["tcp514"], request["udp514"]
+    if not isinstance(tcp, bool) or not isinstance(udp, bool):
+        raise SetupError("Listener choices must be booleans")
+    address, cidr = request["ingest_address"], request["trusted_ingest_cidr"]
+    if not isinstance(address, str) or not isinstance(cidr, str):
+        raise SetupError("Ingest address and trusted network must be strings")
+    if tcp or udp:
+        ip = ipaddress.IPv4Address(address)
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+            raise SetupError("Ingest must bind an assigned, non-loopback unicast IPv4 address")
+        if "/" not in cidr:
+            raise SetupError("Trusted ingest network must include an IPv4 CIDR prefix")
+        network = ipaddress.IPv4Network(cidr, strict=False)
+        if network.prefixlen != 0 and any(network.overlaps(ipaddress.IPv4Network(reserved)) for reserved in
+                                         ("0.0.0.0/8", "127.0.0.0/8", "224.0.0.0/3")):
+            raise SetupError("Select all IPv4 senders or a valid legacy unicast sender network")
+        address, cidr = str(ip), str(network)
+    elif address or cidr:
+        raise SetupError("Leave ingest address and network empty when all listeners are disabled")
+    return Configuration(
+        profile=profile, data_disk=disk, retention_days=retention, tcp514=tcp,
+        udp514=udp, ingest_address=address, trusted_ingest_cidr=cidr,
+    )
+
+
+def budgets(config: Configuration) -> dict[str, int]:
+    profile = PROFILES[config["profile"]]
+    return {
+        "search": profile.search_gb * GB, "future_archive": profile.archive_gb * GB,
+        "buffers": profile.buffer_gb * GB, "headroom": profile.reserve_gb * GB,
+    }
+
+
+def volume_bytes(budget: int) -> int:
+    required = budget + budget // 50 + GIB
+    return ((required + EXTENT - 1) // EXTENT) * EXTENT
+
+
+def retention_bytes(config: Configuration) -> int:
+    return PROFILES[config["profile"]].raw_gb_day * GB * (config["retention_days"] + 1) * 2
+
+
+def required_disk_bytes(config: Configuration) -> int:
+    pools = budgets(config)
+    return (volume_bytes(pools["search"]) + volume_bytes(pools["buffers"]) +
+            pools["future_archive"] + pools["headroom"] + GIB)
+
+
+def appliance() -> bool:
+    return Path("/run/ostree-booted").exists() and Path("/etc/atls/console-enrolled").is_file()
+
+
+def preview(config: Configuration, host: Inventory) -> dict[str, object]:
+    profile = PROFILES[config["profile"]]
+    blockers = []
+    if host["cpu_count"] < profile.cpu_count:
+        blockers.append(f"Profile requires at least {profile.cpu_count} vCPUs")
+    # MemTotal excludes firmware/kernel reservations; allow 1 GiB of configured RAM.
+    if host["memory_bytes"] < (profile.memory_gib - 1) * GIB:
+        blockers.append(f"Profile requires {profile.memory_gib} GiB configured RAM")
+    if host["os_free_bytes"] < 20 * GIB:
+        blockers.append("At least 20 GiB must remain free on the OS /var filesystem")
+    pools = budgets(config)
+    disk = next((disk for disk in host["disks"] if disk["path"] == config["data_disk"]), None)
+    if disk is None:
+        blockers.append("Selected data disk is no longer present")
+    else:
+        blockers.extend(disk["blockers"])
+        if disk["size_bytes"] < required_disk_bytes(config):
+            blockers.append(f"Raw data disk needs at least {required_disk_bytes(config)} bytes, including formatting overhead")
+        if not disk["diskseq"]:
+            blockers.append("Disk generation identity is unavailable")
+        if not disk["blockers"]:
+            signatures = mapping(run_json([
+                "/usr/sbin/wipefs", "--json", "--no-act", "--", disk["path"],
+            ]), "Disk signatures").get("signatures")
+            if not isinstance(signatures, list):
+                raise SetupError("Could not verify disk signatures")
+            if signatures:
+                blockers.append("Disk has existing storage signatures; it will not be used")
+    if retention_bytes(config) > pools["search"]:
+        blockers.append("Search budget cannot cover retention plus one active-index day at the profile rate and 2x sizing estimate")
+    if (config["tcp514"] or config["udp514"]) and config["ingest_address"] not in host["ingest_addresses"]:
+        blockers.append("Selected ingest address is not currently assigned to an active interface")
+    digest = hashlib.sha256(json.dumps(
+        {"configuration": config, "disk": disk, "boot_id": host["boot_id"]},
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    return {
+        "schema_version": 1, "mode": "preview-only", "configuration": config,
+        "resource_checks_passed": not blockers, "blockers": blockers,
+        "storage_budget_bytes": pools,
+        "selected_disk": disk,
+        "required_disk_bytes": required_disk_bytes(config),
+        "provisioning": {
+            "available": not blockers and appliance() and not STATE.exists(),
+            "preview_id": digest,
+            "confirmation_phrase": f"ERASE {config['data_disk']} {digest[:12]}",
+        },
+        "guardrails_percent": {"warning": 70, "critical": 80, "pause_optional": 85,
+                               "preservation": 90, "resume_below": 75},
+        "not_applied": [
+            "No disk is formatted, partitioned, mounted, or written",
+            "Budgets are proposed allocations, not enforced quotas",
+            "No configuration is saved and no services or firewall ports are enabled",
+            "TLS ingest listeners are unavailable; search credentials require separate preparation",
+            "Disk preparation and application activation require separate explicit confirmations",
+        ],
+    }
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    temporary = ""
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+            temporary = output.name
+            os.fchmod(output.fileno(), mode)
+            output.write(text)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        temporary = ""
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if temporary:
+            os.unlink(temporary)
+
+
+def certificate_state() -> dict[str, object]:
+    if not CERTIFICATES_STATE.exists():
+        return {"schema_version": 1, "certificates": {}}
+    state = mapping(json.loads(CERTIFICATES_STATE.read_text()), "Certificate journal")
+    certificates = mapping(state.get("certificates"), "Certificate entries")
+    if state.get("schema_version") != 1:
+        raise SetupError("Unsupported certificate journal version")
+    return {"schema_version": 1, "certificates": certificates}
+
+
+def save_certificate_state(state: dict[str, object]) -> None:
+    CERTIFICATES_STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_write(CERTIFICATES_STATE, json.dumps(state, sort_keys=True, indent=2) + "\n")
+
+
+def certificate_details(certificate: Path) -> dict[str, object]:
+    fingerprint = command([
+        "/usr/bin/openssl", "x509", "-in", str(certificate), "-noout", "-fingerprint", "-sha256",
+    ]).strip()
+    end_date = command([
+        "/usr/bin/openssl", "x509", "-in", str(certificate), "-noout", "-enddate",
+    ]).strip()
+    if not end_date.startswith("notAfter="):
+        raise SetupError("OpenSSL returned an invalid certificate expiry")
+    try:
+        expires = datetime.strptime(end_date.removeprefix("notAfter="), "%b %d %H:%M:%S %Y %Z")
+        start_date = command([
+            "/usr/bin/openssl", "x509", "-in", str(certificate), "-noout", "-startdate",
+        ]).strip()
+        if not start_date.startswith("notBefore="):
+            raise ValueError("invalid certificate start date")
+        starts = datetime.strptime(start_date.removeprefix("notBefore="), "%b %d %H:%M:%S %Y %Z")
+    except ValueError as error:
+        raise SetupError("OpenSSL returned an invalid certificate expiry") from error
+    now = datetime.now(timezone.utc)
+    if starts.replace(tzinfo=timezone.utc) > now:
+        raise SetupError("Certificate is not valid yet")
+    expires = expires.replace(tzinfo=timezone.utc)
+    return {
+        "fingerprint": fingerprint,
+        "expires_at": expires.isoformat(),
+        "days_remaining": int((expires - datetime.now(timezone.utc)).total_seconds() // 86400),
+    }
+
+
+def certificate_names(certificate: Path) -> tuple[set[str], set[str]]:
+    details = command(["/usr/bin/openssl", "x509", "-in", str(certificate), "-noout", "-text"])
+    lines = details.splitlines()
+    for index, line in enumerate(lines):
+        if "X509v3 Subject Alternative Name:" not in line:
+            continue
+        values = []
+        for value in lines[index + 1:]:
+            if not value.strip() or value.lstrip().startswith("X509v3 "):
+                break
+            values.append(value)
+        section = " ".join(values)
+        return set(re.findall(r"DNS:([^,\s]+)", section, re.IGNORECASE)), \
+            set(re.findall(r"IP Address:([^,\s]+)", section, re.IGNORECASE))
+    raise SetupError("Certificate must contain a Subject Alternative Name extension")
+
+
+def validate_certificate_files(
+    certificate: Path, key: Path, *, address: str | None = None, hostname: str | None = None,
+) -> dict[str, object]:
+    for path in (certificate, key):
+        if not path.is_file() or path.stat().st_size > 1024 * 1024:
+            raise SetupError("Certificate and private key must be regular files no larger than 1 MiB")
+    certificate_text, key_text = certificate.read_text(), key.read_text()
+    pem_pattern = r"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----"
+    certificate_labels = re.findall(pem_pattern, certificate_text, flags=re.DOTALL)
+    key_labels = re.findall(pem_pattern, key_text, flags=re.DOTALL)
+    if (not certificate_labels or any(label != "CERTIFICATE" for label in certificate_labels) or
+            re.sub(pem_pattern, "", certificate_text, flags=re.DOTALL).strip()):
+        raise SetupError("Certificate must contain only one or more PEM certificates")
+    if (len(key_labels) != 1 or key_labels[0] not in ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY") or
+            "ENCRYPTED" in key_text or re.sub(pem_pattern, "", key_text, flags=re.DOTALL).strip()):
+        raise SetupError("Private key must be one unencrypted PEM key")
+    command(["/usr/bin/openssl", "x509", "-in", str(certificate), "-noout"])
+    certificate_key = command([
+        "/usr/bin/openssl", "x509", "-in", str(certificate), "-pubkey", "-noout",
+    ]).strip()
+    private_key = command([
+        "/usr/bin/openssl", "pkey", "-in", str(key), "-passin", "pass:", "-pubout",
+    ]).strip()
+    if not certificate_key or certificate_key != private_key:
+        raise SetupError("Certificate and private key do not match or the private key is encrypted")
+    dns_names, ip_names = certificate_names(certificate)
+    if address is not None:
+        expected_ip = str(ipaddress.ip_address(address))
+        try:
+            certificate_ips = {str(ipaddress.ip_address(name)) for name in ip_names}
+        except ValueError as error:
+            raise SetupError("Certificate contains an invalid IP subject alternative name") from error
+        if expected_ip not in certificate_ips:
+            raise SetupError(f"Certificate does not cover the management IP {expected_ip}")
+    if hostname is not None:
+        normalized_hostname = atls_dashboards.public_hostname(hostname)
+
+        def matches(pattern: str) -> bool:
+            pattern = pattern.lower()
+            if pattern.startswith("*."):
+                suffix = pattern[2:]
+                return normalized_hostname.endswith(f".{suffix}") and \
+                    normalized_hostname.count(".") == suffix.count(".") + 1
+            return pattern == normalized_hostname
+
+        if not any(matches(name) for name in dns_names):
+            raise SetupError(f"Certificate does not cover the public hostname {normalized_hostname}")
+    command([
+        "/usr/bin/openssl", "x509", "-in", str(certificate), "-noout",
+        "-checkend", str(CERTIFICATE_RENEW_BEFORE),
+    ])
+    return certificate_details(certificate)
+
+
+def create_self_signed_certificate(
+    common_name: str, address: str, *, hostname: str | None = None,
+) -> tuple[str, str, dict[str, object]]:
+    with tempfile.TemporaryDirectory(prefix="atls-certificate-", dir="/run") as temporary:
+        key, certificate = (Path(temporary) / name for name in ("server.key", "server.crt"))
+        names = [f"IP:{address}", f"DNS:{hostname or 'localhost'}"]
+        command([
+            "/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-sha256",
+            "-days", str(CERTIFICATE_VALID_DAYS), "-subj", f"/CN={common_name}",
+            "-addext", f"subjectAltName={','.join(names)}",
+            "-keyout", str(key), "-out", str(certificate),
+        ])
+        details = validate_certificate_files(certificate, key, address=address, hostname=hostname)
+        return certificate.read_text(), key.read_text(), details
+
+
+def save_certificate_source(
+    service: str, source: str, details: dict[str, object], *, address: str, hostname: str | None = None,
+) -> None:
+    state = certificate_state()
+    certificates = mapping(state["certificates"], "Certificate entries")
+    certificates[service] = {
+        "source": source, "address": address, "hostname": hostname,
+        "fingerprint": details["fingerprint"], "expires_at": details["expires_at"],
+    }
+    state["certificates"] = certificates
+    save_certificate_state(state)
+
+
+def register_cockpit_certificate(value: object) -> dict[str, object]:
+    request = mapping(value, "Cockpit certificate registration")
+    if set(request) != {"address"} or not isinstance(request["address"], str):
+        raise SetupError("Cockpit certificate registration requires its management address")
+    address = str(ipaddress.IPv4Address(request["address"]))
+    details = validate_certificate_files(COCKPIT_CERT, COCKPIT_KEY, address=address)
+    save_certificate_source("cockpit", "generated", details, address=address)
+    return {"registered": True, **details}
+
+
+def certificates_status() -> dict[str, object]:
+    state = certificate_state()
+    entries = mapping(state["certificates"], "Certificate entries")
+    result: dict[str, object] = {}
+    if COCKPIT_CERT.is_file():
+        details = certificate_details(COCKPIT_CERT)
+        entry = mapping(entries.get("cockpit", {}), "Cockpit certificate entry")
+        result["cockpit"] = {
+            "configured": True, "replaceable": COCKPIT_KEY.is_file(),
+            "source": entry.get("source", "unknown"),
+            **details,
+        }
+    else:
+        result["cockpit"] = {"configured": False, "replaceable": False, "source": "unknown"}
+    if DASHBOARDS_STATE.is_file():
+        record = mapping(json.loads(DASHBOARDS_STATE.read_text()), "Dashboards journal")
+        if record.get("phase") == "ready" and DASHBOARDS_CERT.is_file():
+            result["dashboards"] = {
+                "configured": True, "replaceable": record.get("schema_version") == 2 and DASHBOARDS_KEY.is_file(),
+                "source": record.get("certificate_source", "unknown"),
+                **certificate_details(DASHBOARDS_CERT),
+            }
+        else:
+            result["dashboards"] = {"configured": False, "replaceable": False, "source": "unknown"}
+    else:
+        result["dashboards"] = {"configured": False, "replaceable": False, "source": "unknown"}
+    return result
+
+
+def save_state(state: dict[str, object]) -> None:
+    state["updated_at"] = int(time.time())
+    atomic_write(STATE, json.dumps(state, sort_keys=True, indent=2) + "\n")
+
+
+def pool_path(pool: str) -> Path:
+    return DATA / pool
+
+
+def fstab_block(uuids: dict[str, str]) -> str:
+    lines = ["# BEGIN ATLS STORAGE"]
+    for pool in ("search", "buffers"):
+        filesystem_uuid = str(uuid.UUID(uuids[pool]))
+        lines.append(
+            f"UUID={filesystem_uuid} {pool_path(pool)} xfs "
+            "defaults,nodev,nosuid,noexec,prjquota,nofail,x-systemd.device-timeout=10s 0 0"
+        )
+    return "\n".join([*lines, "# END ATLS STORAGE"]) + "\n"
+
+
+def quota_valid(pool: str, budget: int, project: int) -> None:
+    mount = str(pool_path(pool))
+    block_size = os.statvfs(mount).f_frsize
+    expected_limit = budget // block_size * block_size
+    state = command(["/usr/sbin/xfs_quota", "-x", "-c", "state -p", mount])
+    if not re.search(r"Accounting:\s+ON\b", state) or not re.search(r"Enforcement:\s+ON\b", state):
+        raise SetupError(f"{pool}: project quota enforcement is not active")
+    report = command(["/usr/sbin/xfs_quota", "-x", "-c", "report -p -b -n -N", mount])
+    entries = [line.split() for line in report.splitlines() if line.split() and line.split()[0] == f"#{project}"]
+    if len(entries) != 1 or len(entries[0]) < 4 or int(entries[0][3]) * 1024 != expected_limit:
+        raise SetupError(f"{pool}: hard quota does not match {expected_limit} bytes: {report!r}")
+    attributes = command(["/usr/sbin/xfs_io", "-r", "-c", "stat", str(pool_path(pool) / "data")])
+    projid = re.search(r"fsxattr.projid\s*=\s*([0-9]+)", attributes)
+    flags = re.search(r"fsxattr.xflags\s*=\s*(0x[0-9a-fA-F]+)", attributes)
+    if projid is None or int(projid[1]) != project or flags is None or not int(flags[1], 16) & 0x200:
+        raise SetupError(f"{pool}: project ID or quota inheritance is missing")
+
+
+def named_volumes() -> set[str]:
+    return set(command(["/usr/bin/podman", "volume", "ls", "--format", "{{.Name}}"]).splitlines())
+
+
+def verify_volume_bindings() -> None:
+    existing = named_volumes()
+    for name, pool in (("atls-opensearch-data", "search"), ("atls-vector-data", "buffers")):
+        if name not in existing:
+            continue
+        result = run_json(["/usr/bin/podman", "volume", "inspect", name])
+        if not isinstance(result, list) or len(result) != 1:
+            raise SetupError(f"{name}: ambiguous volume metadata")
+        volume = mapping(result[0], "Volume")
+        options = mapping(volume.get("Options"), "Volume options")
+        if (volume.get("Driver") != "local" or options.get("device") != str(pool_path(pool) / "data") or
+                options.get("type") != "none" or options.get("o") != "bind"):
+            raise SetupError(f"{name}: existing volume does not bind the dedicated data filesystem")
+
+
+def storage_status() -> dict[str, object]:
+    if not STATE.exists():
+        return {"ready": False, "phase": "unprepared"}
+    record = mapping(json.loads(STATE.read_text()), "Storage journal")
+    if record.get("schema_version") != 1:
+        raise SetupError("Unsupported storage journal version")
+    if record.get("phase") != "ready":
+        return {"ready": False, "phase": record.get("phase"), "step": record.get("step"),
+                "error": record.get("error"), "recovery_required": True}
+    config = configuration(record.get("configuration"))
+    raw_uuids = mapping(record.get("filesystem_uuids"), "Filesystem UUIDs")
+    uuids: dict[str, str] = {}
+    for pool in ("search", "buffers"):
+        value = raw_uuids.get(pool)
+        if not isinstance(value, str):
+            raise SetupError("Incomplete filesystem identity in storage journal")
+        uuids[pool] = str(uuid.UUID(value))
+    if fstab_block(uuids) not in FSTAB.read_text():
+        raise SetupError("Managed storage mount configuration has drifted")
+    for pool, project in (("search", 100), ("buffers", 101)):
+        result = mapping(run_json([
+            "/usr/bin/findmnt", "--json", "--output", "TARGET,FSTYPE,OPTIONS,UUID",
+            "--target", str(pool_path(pool)),
+        ]), "Mount information").get("filesystems")
+        if not isinstance(result, list) or len(result) != 1:
+            raise SetupError(f"{pool}: dedicated filesystem is unavailable")
+        mount = mapping(result[0], "Mount")
+        options = mount.get("options")
+        if (mount.get("target") != str(pool_path(pool)) or mount.get("fstype") != "xfs" or
+                mount.get("uuid") != uuids[pool] or not isinstance(options, str) or
+                not {"rw", "prjquota", "nodev", "nosuid", "noexec"} <= set(options.split(","))):
+            raise SetupError(f"{pool}: expected filesystem identity or mount protections are missing")
+        quota_valid(pool, budgets(config)[pool], project)
+    verify_volume_bindings()
+    return {"ready": True, "phase": "ready", "configuration": config,
+            "filesystem_uuids": uuids, "storage_budget_bytes": budgets(config),
+            "applications_enabled": RUNTIME_STATE.is_file() and runtime_record().get("phase") in ("ready", "preservation")}
+
+
+def assert_disk_identity(disk: Disk, fd: int) -> None:
+    current = os.stat(disk["path"], follow_symlinks=False)
+    opened = os.fstat(fd)
+    major, minor = (int(value) for value in disk["major_minor"].split(":"))
+    generation = Path(f"/sys/dev/block/{disk['major_minor']}/diskseq").read_text().strip()
+    if (not stat.S_ISBLK(current.st_mode) or current.st_rdev != os.makedev(major, minor) or
+            current.st_rdev != opened.st_rdev or generation != disk["diskseq"]):
+        raise SetupError("Disk identity changed; no further storage commands will run")
+
+
+def search_status() -> dict[str, object]:
+    if not SEARCH_STATE.exists():
+        if SEARCH.exists() or SEARCH.is_symlink():
+            raise SetupError("Search bundle exists without a journal; recovery inspection is required")
+        return {"prepared": False, "phase": "unprepared", "applications_enabled": False}
+    record = mapping(json.loads(SEARCH_STATE.read_text()), "Search journal")
+    if record.get("schema_version") not in (1, 2):
+        raise SetupError("Unsupported search journal version")
+    if record.get("phase") != "prepared":
+        return {"prepared": False, "phase": record.get("phase"), "error": record.get("error"),
+                "recovery_required": True, "applications_enabled": False}
+    legacy = record["schema_version"] == 1
+    atls_search.verify_bundle(SEARCH, mapping(record.get("files"), "Search manifest"), command, legacy=legacy)
+    fingerprint = record.get("ca_fingerprint_sha256")
+    if not isinstance(fingerprint, str) or not fingerprint:
+        raise SetupError("Search journal is missing its CA fingerprint")
+    storage = storage_status()
+    if not storage["ready"]:
+        raise SetupError("Dedicated storage is not ready")
+    config = configuration(storage.get("configuration"))
+    if not legacy and record.get("retention_days") != config["retention_days"]:
+        raise SetupError("Prepared search retention does not match the storage plan")
+    if not legacy and retention_bytes(config) > budgets(config)["search"]:
+        raise SetupError("Search budget cannot cover retention plus one active-index day")
+    return {"prepared": True, "phase": "prepared", "users": atls_search.USERS,
+            "ca_fingerprint_sha256": fingerprint,
+            "retention_prepared": not legacy,
+            "retention_days": None if legacy else config["retention_days"],
+            "applications_enabled": RUNTIME_STATE.is_file() and runtime_record().get("phase") in ("ready", "preservation")}
+
+
+def prepare_search(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Search preparation is allowed only on an enrolled bootc appliance, never a build host")
+    credentials = atls_search.passwords(value)
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if SEARCH_STATE.exists() or SEARCH.exists() or SEARCH.is_symlink():
+            raise SetupError("Search setup already exists; inspect search status instead of repeating preparation")
+        storage = storage_status()
+        if not storage["ready"]:
+            raise SetupError("Prepare and verify dedicated storage before search setup")
+        config = configuration(storage.get("configuration"))
+        if retention_bytes(config) > budgets(config)["search"]:
+            raise SetupError("Search budget cannot cover retention plus one active-index day")
+        SEARCH_STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(SEARCH_STATE.parent, 0o700)
+        record: dict[str, object] = {
+            "schema_version": 2, "phase": "preparing", "retention_days": config["retention_days"],
+            "audit_uid": Path("/proc/self/loginuid").read_text().strip(),
+            "created_at": int(time.time()),
+        }
+        atomic_write(SEARCH_STATE, json.dumps(record, indent=2) + "\n")
+        try:
+            record["files"] = atls_search.build_bundle(
+                SEARCH, SEARCH_ASSETS, credentials, command, retention_days=config["retention_days"],
+            )
+            record["ca_fingerprint_sha256"] = command([
+                "/usr/bin/openssl", "x509", "-in", str(SEARCH / "tls" / "ca.crt"),
+                "-noout", "-fingerprint", "-sha256",
+            ]).strip()
+            record["phase"] = "prepared"
+            atomic_write(SEARCH_STATE, json.dumps(record, indent=2) + "\n")
+            return search_status()
+        except (SetupError, ValueError, OSError) as error:
+            record["phase"] = "failed"
+            record["error"] = str(error)
+            try:
+                atomic_write(SEARCH_STATE, json.dumps(record, indent=2) + "\n")
+            except OSError as journal_error:
+                raise SetupError(f"{error}; also failed to persist search journal: {journal_error}") from error
+            raise
+    finally:
+        os.close(lock)
+
+
+def firewall_rule(config: Configuration, protocol: str) -> str:
+    return (f'rule family="ipv4" source address="{config["trusted_ingest_cidr"]}" '
+            f'destination address="{config["ingest_address"]}" '
+            f'port port="514" protocol="{protocol}" accept')
+
+
+def listener_protocols(config: Configuration) -> list[str]:
+    return [protocol for protocol, enabled in (("tcp", config["tcp514"]), ("udp", config["udp514"])) if enabled]
+
+
+def firewall_query(rule: str, *, permanent: bool = False) -> bool:
+    args = ["/usr/bin/firewall-cmd", "--zone=public"]
+    if permanent:
+        args.append("--permanent")
+    args.append(f"--query-rich-rule={rule}")
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired as error:
+        raise SetupError("Firewall query timed out") from error
+    if result.returncode not in (0, 1):
+        raise SetupError(f"Firewall query failed: {result.stderr.strip()}")
+    return result.returncode == 0
+
+
+def firewall_port_query(port: int, *, permanent: bool = False) -> bool:
+    args = ["/usr/bin/firewall-cmd", "--zone=public"]
+    if permanent:
+        args.append("--permanent")
+    args.append(f"--query-port={port}/tcp")
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired as error:
+        raise SetupError("Firewall query timed out") from error
+    if result.returncode not in (0, 1):
+        raise SetupError(f"Firewall query failed: {result.stderr.strip()}")
+    return result.returncode == 0
+
+
+def ingress(config: Configuration, enabled: bool, *, permanent: bool = False) -> None:
+    for protocol in listener_protocols(config):
+        rule = firewall_rule(config, protocol)
+        if firewall_query(rule, permanent=permanent) == enabled:
+            continue
+        args = ["/usr/bin/firewall-cmd", "--zone=public"]
+        if permanent:
+            args.append("--permanent")
+        args.append(f'--{"add" if enabled else "remove"}-rich-rule={rule}')
+        command(args, timeout=30)
+
+
+def runtime_record() -> dict[str, object]:
+    record = mapping(json.loads(RUNTIME_STATE.read_text()), "Runtime journal")
+    if record.get("schema_version") != 1:
+        raise SetupError("Unsupported runtime journal version")
+    return record
+
+
+def save_runtime(record: dict[str, object]) -> None:
+    record["updated_at"] = int(time.time())
+    atomic_write(RUNTIME_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+
+
+def runtime_configuration(record: dict[str, object]) -> Configuration:
+    config = configuration(record.get("configuration"))
+    storage = storage_status()
+    if not storage["ready"] or config != storage.get("configuration"):
+        raise SetupError("Runtime plan does not match healthy dedicated storage")
+    if not search_status().get("retention_prepared"):
+        raise SetupError("Prepared search credentials or retention are unavailable")
+    expected = {"opensearch/opensearch.yml"}
+    if listener_protocols(config):
+        expected.update(("vector/envelope.yaml", "vector/search-sink.yaml"))
+        expected.update(f"vector/syslog-{protocol}.yaml" for protocol in listener_protocols(config))
+    manifest = mapping(record.get("files"), "Runtime manifest")
+    if set(manifest) != expected:
+        raise SetupError("Runtime configuration manifest is incomplete or unsupported")
+    for relative, digest in manifest.items():
+        path = ETC / relative
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644 or
+                hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise SetupError(f"Runtime configuration has drifted: {relative}")
+    return config
+
+
+def usage_percent(config: Configuration) -> dict[str, float]:
+    result: dict[str, float] = {}
+    for pool, project in (("search", 100), ("buffers", 101)):
+        report = command(["/usr/sbin/xfs_quota", "-x", "-c", "report -p -b -n -N", str(pool_path(pool))])
+        rows = [line.split() for line in report.splitlines() if line.split() and line.split()[0] == f"#{project}"]
+        if len(rows) != 1 or len(rows[0]) < 4:
+            raise SetupError(f"{pool}: cannot read project quota usage")
+        result[pool] = int(rows[0][1]) * 1024 / budgets(config)[pool] * 100
+    space = os.statvfs("/var")
+    result["os"] = (1 - space.f_bavail / space.f_blocks) * 100
+    return result
+
+
+def runtime_status() -> dict[str, object]:
+    if not RUNTIME_STATE.exists():
+        if any((ETC / name).exists() for name in ("enrolled", "runtime-ready", "opensearch", "vector")):
+            return {"enabled": False, "phase": "orphaned", "recovery_required": True,
+                    "error": "Runtime configuration exists without its journal"}
+        prepared = search_status()
+        available = prepared.get("retention_prepared") is True
+        return {"enabled": False, "phase": "unconfigured", "activation_available": available,
+                "configuration": storage_status().get("configuration") if available else None}
+    record = runtime_record()
+    if record.get("phase") not in ("ready", "preservation"):
+        return {"enabled": False, "phase": record.get("phase"), "error": record.get("error"),
+                "recovery_required": True}
+    config = runtime_configuration(record)
+    services = {}
+    for name in ("opensearch", "vector"):
+        services[name] = command(["/usr/bin/systemctl", "show", f"atls-{name}.service",
+                                  "--property=ActiveState", "--value"]).strip()
+    return {"enabled": True, "phase": record["phase"], "services": services,
+            "usage_percent": usage_percent(config), "configuration": config,
+            "guardrail_level": record.get("guardrail_level"), "last_checked_at": record.get("updated_at"),
+            "ingest_paused": record["phase"] == "preservation"}
+
+
+def dashboards_endpoint() -> tuple[str, str]:
+    address, network = atls_dashboards.management_endpoint(MANAGEMENT_ZONE.read_text())
+    if address not in inventory()["ingest_addresses"]:
+        raise SetupError("The enrolled management address is no longer assigned")
+    if command(["/usr/bin/firewall-cmd", "--get-default-zone"]).strip() != "public":
+        raise SetupError("Expected the enrolled public firewall zone")
+    active = command(["/usr/bin/firewall-cmd", "--get-active-zones"])
+    zones = [line.split()[0] for line in active.splitlines() if line and not line[0].isspace()]
+    if zones != ["public"]:
+        raise SetupError("Unexpected active firewall zones; inspect management exposure")
+    rule = atls_dashboards.firewall_rule(address, network, 9090)
+    if not firewall_query(rule) or not firewall_query(rule, permanent=True):
+        raise SetupError("The active and permanent Cockpit management rules do not match enrollment")
+    for permanent in (False, True):
+        args = ["/usr/bin/firewall-cmd", "--zone=public"]
+        if permanent:
+            args.append("--permanent")
+        for option in ("--list-ports", "--list-forward-ports"):
+            if command([*args, option]).strip():
+                raise SetupError("Unexpected public firewall ports or forwarding; inspect management exposure")
+        if set(command([*args, "--list-services"]).split()) - {"dhcpv6-client"}:
+            raise SetupError("Unexpected public firewall services; inspect management exposure")
+        for rule in command([*args, "--list-rich-rules"]).splitlines():
+            if "service name=" in rule or "forward-port " in rule:
+                raise SetupError("Unexpected public firewall service or forwarding rule")
+            for first, last in re.findall(r'port="([0-9]+)(?:-([0-9]+))?" protocol="tcp"', rule):
+                if int(first) <= 5601 <= int(last or first):
+                    raise SetupError("A Dashboards firewall rule already exists; inspect management exposure")
+    if command(["/usr/bin/firewall-cmd", "--direct", "--get-all-rules"]).strip():
+        raise SetupError("Direct firewall rules require inspection before Dashboards installation")
+    return address, network
+
+
+def dashboards_status() -> dict[str, object]:
+    if not DASHBOARDS_STATE.exists():
+        if DASHBOARDS_CERT.exists() or (ETC / "dashboards").exists():
+            raise SetupError("Dashboards files exist without a journal; recovery inspection is required")
+        runtime = runtime_status()
+        if not runtime.get("enabled"):
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False}
+        if mapping(runtime.get("services"), "Runtime services").get("opensearch") != "active":
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False}
+        address, network = dashboards_endpoint()
+        return {"enabled": False, "phase": "unconfigured", "installation_available": True,
+                "address": address, "trusted_cidr": network}
+    record = mapping(json.loads(DASHBOARDS_STATE.read_text()), "Dashboards journal")
+    schema_version = record.get("schema_version")
+    if schema_version not in (1, 2):
+        raise SetupError("Unsupported Dashboards journal version")
+    if record.get("phase") != "ready":
+        return {"enabled": False, "phase": record.get("phase"), "error": record.get("error"),
+                "recovery_required": True}
+    address, network, fingerprint = record.get("address"), record.get("trusted_cidr"), record.get("fingerprint")
+    if not isinstance(address, str) or not isinstance(network, str) or not isinstance(fingerprint, str):
+        raise SetupError("Incomplete Dashboards journal")
+    if not DASHBOARDS_CERT.is_file() or not (ETC / "dashboards/ready").is_file():
+        raise SetupError("Dashboards certificate or ready marker is missing")
+    if schema_version == 1:
+        rule = atls_dashboards.firewall_rule(address, network, 5601)
+        if not firewall_query(rule) or not firewall_query(rule, permanent=True):
+            raise SetupError("Legacy Dashboards management firewall rules are missing")
+        return {
+            "enabled": True, "phase": "ready", "address": address, "trusted_cidr": network,
+            "fingerprint": fingerprint, "service": command([
+                "/usr/bin/systemctl", "show", "atls-dashboards.service",
+                "--property=ActiveState", "--value",
+            ]).strip(), "public_access": False, "certificate_source": "unknown",
+        }
+    try:
+        hostname = atls_dashboards.public_hostname(record.get("public_hostname"))
+    except ValueError as error:
+        raise SetupError("Invalid public Dashboards hostname in the installation journal") from error
+    if not firewall_port_query(5601) or not firewall_port_query(5601, permanent=True):
+        raise SetupError("Public Dashboards firewall port is missing; recovery inspection is required")
+    service = command(["/usr/bin/systemctl", "show", "atls-dashboards.service",
+                       "--property=ActiveState", "--value"]).strip()
+    return {"enabled": True, "phase": "ready", "address": address, "trusted_cidr": network,
+            "fingerprint": fingerprint, "service": service, "public_access": True,
+            "public_hostname": hostname, "certificate_source": record.get("certificate_source", "unknown"),
+            **certificate_details(DASHBOARDS_CERT)}
+
+
+def wait_dashboards(address: str, hostname: str) -> None:
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=str(DASHBOARDS_CERT))
+    if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+
+    class BoundHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            raw = socket.create_connection((address, self.port), self.timeout, self.source_address)
+            self.sock = context.wrap_socket(raw, server_hostname=self.host)
+
+    deadline = time.monotonic() + 180
+    last_error = "Dashboards has not responded"
+    while time.monotonic() < deadline:
+        connection = BoundHTTPSConnection(hostname, 5601, timeout=5, context=context)
+        try:
+            connection.request("GET", "/app/login")
+            response = connection.getresponse()
+            if response.status == 200:
+                command(["/usr/bin/systemctl", "is-active", "--quiet", "atls-dashboards.service"])
+                return
+            last_error = f"Dashboards returned HTTP {response.status}"
+        except (http.client.HTTPException, OSError, TimeoutError) as error:
+            last_error = str(error)
+        finally:
+            connection.close()
+        time.sleep(2)
+    raise SetupError(f"Dashboards readiness timed out: {last_error}")
+
+
+def write_cockpit_material(certificate: str, key: str) -> None:
+    atomic_write(COCKPIT_CERT, certificate, 0o644)
+    atomic_write(COCKPIT_KEY, key, 0o640)
+    os.chown(COCKPIT_KEY, 0, 65532)
+    command(["/usr/sbin/restorecon", str(COCKPIT_CERT), str(COCKPIT_KEY)])
+
+
+def restore_certificate_journal(path: Path, previous: str | None) -> None:
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
+        atomic_write(path, previous)
+
+
+def replace_cockpit_material(
+    certificate: str, key: str, details: dict[str, object], address: str, source: str,
+) -> None:
+    previous_certificate, previous_key = COCKPIT_CERT.read_text(), COCKPIT_KEY.read_text()
+    previous_state = CERTIFICATES_STATE.read_text() if CERTIFICATES_STATE.exists() else None
+    if source == "customer":
+        save_certificate_source("cockpit", source, details, address=address)
+    try:
+        write_cockpit_material(certificate, key)
+        command(["/usr/bin/systemctl", "restart", "atls-cockpit.service"], timeout=180)
+        command(["/usr/bin/systemctl", "is-active", "--quiet", "atls-cockpit.service"])
+        if source != "customer":
+            save_certificate_source("cockpit", source, details, address=address)
+    except (SetupError, OSError) as error:
+        rollback_errors: list[str] = []
+        try:
+            write_cockpit_material(previous_certificate, previous_key)
+            restore_certificate_journal(CERTIFICATES_STATE, previous_state)
+            command(["/usr/bin/systemctl", "restart", "atls-cockpit.service"], timeout=180)
+            command(["/usr/bin/systemctl", "is-active", "--quiet", "atls-cockpit.service"])
+        except (SetupError, OSError) as rollback_error:
+            rollback_errors.append(str(rollback_error))
+        if rollback_errors:
+            raise SetupError(f"{error}; Cockpit certificate rollback failed: {rollback_errors}") from error
+        raise SetupError(f"Cockpit certificate was not changed: {error}") from error
+
+
+def dashboard_secrets(certificate: Path, key: Path) -> None:
+    names = ("atls-dashboards-cert", "atls-dashboards-key")
+    existing = set(command([
+        "/usr/bin/podman", "secret", "ls", "--format", "{{.Name}}",
+    ]).splitlines())
+    for name in names:
+        if name in existing:
+            command(["/usr/bin/podman", "secret", "rm", name])
+    for name, path in zip(names, (certificate, key)):
+        command(["/usr/bin/podman", "secret", "create", name, str(path)])
+
+
+def replace_dashboards_material(
+    certificate: str, key: str, details: dict[str, object], source: str,
+) -> None:
+    previous_journal = DASHBOARDS_STATE.read_text()
+    record = mapping(json.loads(previous_journal), "Dashboards journal")
+    if record.get("schema_version") != 2 or record.get("phase") != "ready":
+        raise SetupError("Certificate replacement requires a ready public Dashboards installation")
+    address, hostname = record.get("address"), record.get("public_hostname")
+    if not isinstance(address, str) or not isinstance(hostname, str):
+        raise SetupError("Public Dashboards journal is incomplete")
+    if not DASHBOARDS_CERT.is_file() or not DASHBOARDS_KEY.is_file():
+        raise SetupError("Persistent Dashboards certificate key is missing; inspect before recovery")
+    previous_certificate, previous_key = DASHBOARDS_CERT.read_text(), DASHBOARDS_KEY.read_text()
+    existing_secrets = set(command([
+        "/usr/bin/podman", "secret", "ls", "--format", "{{.Name}}",
+    ]).splitlines())
+    if not {"atls-dashboards-cert", "atls-dashboards-key"} <= existing_secrets:
+        raise SetupError("Dashboards certificate secrets are missing; inspect before recovery")
+    service = command([
+        "/usr/bin/systemctl", "show", "atls-dashboards.service", "--property=ActiveState", "--value",
+    ]).strip()
+    was_active = service == "active"
+    if source == "customer":
+        record["certificate_source"] = source
+        atomic_write(DASHBOARDS_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+    try:
+        with tempfile.TemporaryDirectory(prefix="atls-dashboard-certificate-", dir="/run") as temporary:
+            staged_certificate, staged_key = (
+                Path(temporary) / name for name in ("server.crt", "server.key")
+            )
+            atomic_write(staged_certificate, certificate)
+            atomic_write(staged_key, key)
+            command(["/usr/bin/systemctl", "stop", "atls-dashboards.service"], timeout=180)
+            dashboard_secrets(staged_certificate, staged_key)
+            atomic_write(DASHBOARDS_CERT, certificate)
+            atomic_write(DASHBOARDS_KEY, key)
+            command(["/usr/sbin/restorecon", str(DASHBOARDS_CERT), str(DASHBOARDS_KEY)])
+            if was_active:
+                command(["/usr/bin/systemctl", "start", "atls-dashboards.service"], timeout=180)
+                wait_dashboards(address, hostname)
+        record["certificate_source"] = source
+        record["fingerprint"] = details["fingerprint"]
+        record["expires_at"] = details["expires_at"]
+        atomic_write(DASHBOARDS_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+    except (SetupError, OSError) as error:
+        rollback_errors: list[str] = []
+        try:
+            command(["/usr/bin/systemctl", "stop", "atls-dashboards.service"], timeout=180)
+            with tempfile.TemporaryDirectory(prefix="atls-dashboard-rollback-", dir="/run") as temporary:
+                old_certificate, old_key = (
+                    Path(temporary) / name for name in ("server.crt", "server.key")
+                )
+                atomic_write(old_certificate, previous_certificate)
+                atomic_write(old_key, previous_key)
+                dashboard_secrets(old_certificate, old_key)
+            atomic_write(DASHBOARDS_CERT, previous_certificate)
+            atomic_write(DASHBOARDS_KEY, previous_key)
+            command(["/usr/sbin/restorecon", str(DASHBOARDS_CERT), str(DASHBOARDS_KEY)])
+            restore_certificate_journal(DASHBOARDS_STATE, previous_journal)
+            if was_active:
+                command(["/usr/bin/systemctl", "start", "atls-dashboards.service"], timeout=180)
+                wait_dashboards(address, hostname)
+        except (SetupError, OSError) as rollback_error:
+            rollback_errors.append(str(rollback_error))
+        if rollback_errors:
+            raise SetupError(f"{error}; Dashboards certificate rollback failed: {rollback_errors}") from error
+        raise SetupError(f"Dashboards certificate was not changed: {error}") from error
+
+
+def replace_certificate(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Certificate replacement is allowed only on an enrolled bootc appliance")
+    request = mapping(value, "Certificate replacement")
+    if set(request) != {"service", "certificate", "private_key"}:
+        raise SetupError("Certificate replacement requires service, certificate, and private_key")
+    service, certificate, key = request["service"], request["certificate"], request["private_key"]
+    if service not in ("cockpit", "dashboards") or not isinstance(certificate, str) or \
+            not isinstance(key, str) or len(certificate) > 1024 * 1024 or len(key) > 1024 * 1024:
+        raise SetupError("Select a supported service and provide certificate and key files no larger than 1 MiB")
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SetupError("Another setup or certificate operation is in progress") from error
+        with tempfile.TemporaryDirectory(prefix="atls-certificate-upload-", dir="/run") as temporary:
+            cert_path, key_path = Path(temporary) / "uploaded.crt", Path(temporary) / "uploaded.key"
+            atomic_write(cert_path, certificate)
+            atomic_write(key_path, key)
+            if service == "cockpit":
+                address, _ = atls_dashboards.management_endpoint(MANAGEMENT_ZONE.read_text())
+                details = validate_certificate_files(cert_path, key_path, address=address)
+                replace_cockpit_material(certificate, key, details, address, "customer")
+            else:
+                if not DASHBOARDS_STATE.is_file():
+                    raise SetupError("Dashboards is not installed")
+                record = mapping(json.loads(DASHBOARDS_STATE.read_text()), "Dashboards journal")
+                if record.get("schema_version") != 2 or record.get("phase") != "ready":
+                    raise SetupError("Certificate replacement requires a ready public Dashboards installation")
+                address, hostname = record.get("address"), record.get("public_hostname")
+                if not isinstance(address, str) or not isinstance(hostname, str):
+                    raise SetupError("Public Dashboards journal is incomplete")
+                details = validate_certificate_files(cert_path, key_path, hostname=hostname)
+                replace_dashboards_material(certificate, key, details, "customer")
+        return certificates_status()
+    finally:
+        os.close(lock)
+
+
+def renew_one_certificate(service: str) -> dict[str, object]:
+    state = certificate_state()
+    entries = mapping(state["certificates"], "Certificate entries")
+    if service == "cockpit":
+        entry = mapping(entries.get("cockpit", {}), "Cockpit certificate entry")
+        if entry.get("source") != "generated":
+            raise SetupError("Cockpit certificate is not managed as generated; replace it explicitly")
+        address, _ = atls_dashboards.management_endpoint(MANAGEMENT_ZONE.read_text())
+        certificate, key, details = create_self_signed_certificate("ATLS-Simple", address)
+        replace_cockpit_material(certificate, key, details, address, "generated")
+    elif service == "dashboards":
+        if not DASHBOARDS_STATE.is_file():
+            raise SetupError("Dashboards is not installed")
+        record = mapping(json.loads(DASHBOARDS_STATE.read_text()), "Dashboards journal")
+        if record.get("schema_version") != 2 or record.get("phase") != "ready":
+            raise SetupError("Automatic renewal requires a ready public Dashboards installation")
+        if record.get("certificate_source") != "generated":
+            raise SetupError("Dashboards certificate is customer-managed; replace it explicitly")
+        address, hostname = record.get("address"), record.get("public_hostname")
+        if not isinstance(address, str) or not isinstance(hostname, str):
+            raise SetupError("Public Dashboards journal is incomplete")
+        certificate, key, details = create_self_signed_certificate(
+            "ATLS-Dashboards", address, hostname=hostname,
+        )
+        replace_dashboards_material(certificate, key, details, "generated")
+    else:
+        raise SetupError("Unsupported certificate service")
+    return certificates_status()
+
+
+def renew_certificates() -> dict[str, object]:
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SetupError("Another setup or certificate operation is in progress") from error
+        renewed: list[str] = []
+        skipped: list[str] = []
+        status = certificates_status()
+        for service in ("cockpit", "dashboards"):
+            certificate = mapping(status[service], f"{service} certificate status")
+            if not certificate.get("configured") or certificate.get("source") != "generated":
+                skipped.append(service)
+                continue
+            expires_at = certificate.get("expires_at")
+            if not isinstance(expires_at, str):
+                raise SetupError(f"Invalid {service} certificate expiry")
+            try:
+                expires = datetime.fromisoformat(expires_at)
+            except ValueError as error:
+                raise SetupError(f"Invalid {service} certificate expiry") from error
+            if expires.tzinfo is None:
+                raise SetupError(f"Invalid {service} certificate expiry")
+            if (expires - datetime.now(timezone.utc)).total_seconds() > CERTIFICATE_RENEW_BEFORE:
+                skipped.append(service)
+                continue
+            renew_one_certificate(service)
+            renewed.append(service)
+        return {"renewed": renewed, "skipped": skipped}
+    finally:
+        os.close(lock)
+
+
+def renew_certificate(value: object) -> dict[str, object]:
+    request = mapping(value, "Certificate renewal")
+    service = request.get("service")
+    if set(request) != {"service"} or not isinstance(service, str):
+        raise SetupError("Certificate renewal requires a service name")
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SetupError("Another setup or certificate operation is in progress") from error
+        return renew_one_certificate(service)
+    finally:
+        os.close(lock)
+
+
+def start_dashboards() -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Dashboards startup is allowed only on an enrolled bootc appliance")
+    if not DASHBOARDS_STATE.is_file():
+        raise SetupError("Dashboards installation journal is missing; recovery inspection is required")
+    record = mapping(json.loads(DASHBOARDS_STATE.read_text()), "Dashboards journal")
+    schema_version = record.get("schema_version")
+    if schema_version not in (1, 2) or record.get("phase") != "ready":
+        raise SetupError("Dashboards installation is incomplete; recovery inspection is required")
+    address, network, fingerprint = record.get("address"), record.get("trusted_cidr"), record.get("fingerprint")
+    if not isinstance(address, str) or not isinstance(network, str) or not isinstance(fingerprint, str):
+        raise SetupError("Incomplete Dashboards journal")
+    if not DASHBOARDS_CERT.is_file() or not (ETC / "dashboards/ready").is_file():
+        raise SetupError("Dashboards certificate or ready marker is missing")
+    if schema_version == 1:
+        rule = atls_dashboards.firewall_rule(address, network, 5601)
+        if not firewall_query(rule) or not firewall_query(rule, permanent=True):
+            raise SetupError("Dashboards firewall rules are missing; recovery inspection is required")
+    elif not firewall_port_query(5601) or not firewall_port_query(5601, permanent=True):
+        raise SetupError("Public Dashboards firewall port is missing; recovery inspection is required")
+    command(["/usr/bin/systemctl", "start", "atls-dashboards.service"], timeout=180)
+    return dashboards_status()
+
+
+def install_dashboards(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Dashboards installation is allowed only on an enrolled bootc appliance")
+    request = mapping(value, "Dashboards installation")
+    if set(request) != {"confirmation", "address", "trusted_cidr", "public_hostname"} or \
+            request["confirmation"] != "INSTALL PUBLIC DASHBOARDS":
+        raise SetupError("Explicit INSTALL PUBLIC DASHBOARDS confirmation is required")
+    try:
+        hostname = atls_dashboards.public_hostname(request["public_hostname"])
+    except ValueError as error:
+        raise SetupError(str(error)) from error
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if DASHBOARDS_STATE.exists() or DASHBOARDS_CERT.exists() or (ETC / "dashboards").exists():
+            raise SetupError("Dashboards setup already exists; inspect its status before recovery")
+        status = dashboards_status()
+        if not status.get("installation_available"):
+            raise SetupError("Activate logging and start OpenSearch before installing Dashboards")
+        address, network = str(status["address"]), str(status["trusted_cidr"])
+        if request["address"] != address or request["trusted_cidr"] != network:
+            raise SetupError("Management network changed; check Dashboards status and confirm the current plan")
+        existing_secrets = set(command(["/usr/bin/podman", "secret", "ls", "--format", "{{.Name}}"]).splitlines())
+        if existing_secrets & set(DASHBOARDS_SECRETS) or "atls-search-ca" not in existing_secrets:
+            raise SetupError("Dashboards or search secrets are missing or already exist; inspect before recovery")
+        command(["/usr/bin/systemctl", "is-active", "--quiet", "atls-opensearch.service"])
+        api = lambda method, resource, body: atls_search.api(SEARCH, method, resource, body)
+        atls_dashboards.check_security(api)
+        record: dict[str, object] = {
+            "schema_version": 2, "phase": "installing", "address": address, "trusted_cidr": network,
+            "public_hostname": hostname, "certificate_source": "generated",
+            "audit_uid": Path("/proc/self/loginuid").read_text().strip(), "created_at": int(time.time()),
+        }
+        atomic_write(DASHBOARDS_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+        runtime_port_added = False
+        permanent_port_added = False
+        try:
+            command(["/usr/bin/podman", "load", "--input", "/usr/share/atls/images/dashboards-arm64.oci"], timeout=180)
+            command(["/usr/bin/podman", "image", "inspect", DASHBOARDS_IMAGE], timeout=15)
+            with tempfile.TemporaryDirectory(prefix="atls-dashboards-", dir="/run") as temporary:
+                directory = Path(temporary)
+                key, certificate, config = (directory / name for name in ("server.key", "server.crt", "config.json"))
+                certificate_pem, key_pem, details = create_self_signed_certificate(
+                    "ATLS-Dashboards", address, hostname=hostname,
+                )
+                atomic_write(certificate, certificate_pem)
+                atomic_write(key, key_pem)
+                password = secrets.token_hex(32)
+                atomic_write(config, atls_dashboards.configuration(
+                    address, hostname, password, secrets.token_hex(32),
+                ))
+                atomic_write(DASHBOARDS_CERT, certificate_pem)
+                atomic_write(DASHBOARDS_KEY, key_pem)
+                record["fingerprint"] = details["fingerprint"]
+                record["expires_at"] = details["expires_at"]
+                for name, path in zip(DASHBOARDS_SECRETS, (config, certificate, key)):
+                    command(["/usr/bin/podman", "secret", "create", name, str(path)])
+                atls_dashboards.provision_security(api, password)
+            (ETC / "dashboards").mkdir(mode=0o755)
+            atomic_write(ETC / "dashboards/ready", "")
+            command(["/usr/bin/systemctl", "daemon-reload"])
+            command(["/usr/bin/systemctl", "start", "atls-dashboards.service"], timeout=180)
+            wait_dashboards(address, hostname)
+            command(["/usr/bin/firewall-cmd", "--zone=public", "--permanent", "--add-port=5601/tcp"])
+            permanent_port_added = True
+            command(["/usr/bin/firewall-cmd", "--zone=public", "--add-port=5601/tcp"])
+            runtime_port_added = True
+            record["phase"] = "ready"
+            atomic_write(DASHBOARDS_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+            return dashboards_status()
+        except (SetupError, ValueError, OSError, urllib.error.URLError) as error:
+            record.update(phase="failed", error=str(error))
+            cleanup_errors = []
+            for operation in (
+                lambda: command(["/usr/bin/systemctl", "stop", "atls-dashboards.service"]),
+                lambda: (ETC / "dashboards/ready").unlink(missing_ok=True),
+                lambda: command(["/usr/bin/firewall-cmd", "--zone=public", "--remove-port=5601/tcp"])
+                if runtime_port_added and firewall_port_query(5601) else None,
+                lambda: command(["/usr/bin/firewall-cmd", "--zone=public", "--permanent", "--remove-port=5601/tcp"])
+                if permanent_port_added and firewall_port_query(5601, permanent=True) else None,
+            ):
+                try:
+                    operation()
+                except (SetupError, OSError) as cleanup_error:
+                    cleanup_errors.append(str(cleanup_error))
+            record["cleanup_errors"] = cleanup_errors
+            atomic_write(DASHBOARDS_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+            raise SetupError(f"{error}" + (f"; cleanup failed: {cleanup_errors}" if cleanup_errors else "")) from error
+    finally:
+        os.close(lock)
+
+
+def wait_search(*, initialized: bool) -> None:
+    deadline = time.monotonic() + 180
+    last_error = "Search has not responded"
+    while time.monotonic() < deadline:
+        try:
+            response = atls_search.api(
+                SEARCH, "GET", "_cluster/health?wait_for_status=yellow&timeout=5s" if initialized else "",
+            )
+            if not initialized:
+                return
+            health = mapping(response, "Search health")
+            if health.get("status") in ("yellow", "green") and health.get("timed_out") is False:
+                return
+            last_error = f"Search shard recovery is incomplete: {health.get('status')}"
+        except urllib.error.HTTPError as error:
+            if not initialized and error.code == 503:
+                return
+            last_error = f"Search returned HTTP {error.code}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            last_error = str(error)
+        time.sleep(2)
+    raise SetupError(f"Search readiness timed out: {last_error}")
+
+
+def wait_vector(config: Configuration) -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        listening = all(
+            f'{config["ingest_address"]}:514' in command([
+                "/usr/sbin/ss", "--no-header", "--listening", "--numeric", f"--{protocol}",
+            ]).split()
+            for protocol in listener_protocols(config)
+        )
+        if listening:
+            command(["/usr/bin/systemctl", "is-active", "--quiet", "atls-vector.service"])
+            return
+        time.sleep(1)
+    raise SetupError("Vector did not bind every selected listener")
+
+
+def bootstrap_search(record: dict[str, object]) -> None:
+    name = f"atls-bootstrap-{uuid.uuid4().hex}"
+    sources = [SEARCH / "tls" / filename for filename in ("ca.crt", "admin.crt", "admin.key")]
+    sources.extend(SEARCH / "security" / f"{filename}.yml" for filename in atls_search.SECURITY_FILES)
+    names = [f"{name}-{number}" for number in range(len(sources))]
+    record.update(bootstrap_container=name, bootstrap_secrets=names)
+    save_runtime(record)
+    created = []
+    try:
+        mounts = []
+        for secret, source in zip(names, sources):
+            command(["/usr/bin/podman", "secret", "create", secret, str(source)])
+            created.append(secret)
+            directory = "admin" if source.parent.name == "tls" else "bootstrap"
+            mounts.extend(("--secret", f"{secret},type=mount,target=/{directory}/{source.name},uid=1000,gid=1000,mode=0400"))
+        command([
+            "/usr/bin/podman", "run", "--rm", f"--name={name}", "--pull=never", "--network=host",
+            "--user=1000:1000", "--cap-drop=all", "--security-opt=no-new-privileges",
+            "--memory=384m", "--env=JAVA_OPTS=-Xms32m -Xmx128m",
+            *mounts, "--entrypoint=/usr/share/opensearch/plugins/opensearch-security/tools/securityadmin.sh",
+            IMAGES["opensearch"], "-h", "localhost", "-p", "9200", "-cn", "atls-simple", "-cd", "/bootstrap",
+            "-cacert", "/admin/ca.crt", "-cert", "/admin/admin.crt", "-key", "/admin/admin.key",
+        ], timeout=180)
+    finally:
+        errors = []
+        try:
+            command(["/usr/bin/podman", "rm", "--force", "--ignore", name])
+        except (SetupError, OSError) as error:
+            errors.append(str(error))
+        for secret in created:
+            try:
+                command(["/usr/bin/podman", "secret", "rm", secret])
+            except (SetupError, OSError) as error:
+                errors.append(str(error))
+        if errors:
+            raise SetupError(f"Bootstrap resource cleanup failed; inspect {name}: {errors}")
+
+
+def activate_runtime(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Activation is allowed only on an enrolled bootc appliance, never a build host")
+    if value != {"confirmation": "ACTIVATE LOGGING"}:
+        raise SetupError("Explicit ACTIVATE LOGGING confirmation is required")
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (RUNTIME_STATE.exists() or any((ETC / name).exists() for name in
+                                        ("enrolled", "runtime-ready", "opensearch", "vector"))):
+            raise SetupError("Runtime setup already exists; inspect runtime status; do not repeat activation")
+        prepared = search_status()
+        if not prepared.get("retention_prepared"):
+            raise SetupError("Prepare current-version search credentials and retention before activation")
+        config = configuration(storage_status().get("configuration"))
+        host = inventory()
+        if listener_protocols(config) and config["ingest_address"] not in host["ingest_addresses"]:
+            raise SetupError("Planned ingest address is no longer assigned")
+        if host["os_free_bytes"] < 20 * GIB:
+            raise SetupError("Activation requires at least 20 GiB free on /var")
+        for pool in ("search", "buffers"):
+            if any((pool_path(pool) / "data").iterdir()):
+                raise SetupError(f"{pool}: activation refuses pre-existing application data")
+        command(["/usr/bin/firewall-cmd", "--state"], timeout=15)
+        if command(["/usr/bin/firewall-cmd", "--get-default-zone"]).strip() != "public":
+            raise SetupError("Expected the enrolled public firewall zone")
+        for protocol in listener_protocols(config):
+            rule = firewall_rule(config, protocol)
+            if firewall_query(rule) or firewall_query(rule, permanent=True):
+                raise SetupError("Ingest firewall rule already exists; recovery inspection is required")
+        existing_secrets = set(command(["/usr/bin/podman", "secret", "ls", "--format", "{{.Name}}"]).splitlines())
+        if existing_secrets & SECRETS.keys():
+            raise SetupError("Runtime secrets already exist; recovery inspection is required")
+        record: dict[str, object] = {
+            "schema_version": 1, "phase": "activating", "configuration": config,
+            "audit_uid": Path("/proc/self/loginuid").read_text().strip(), "created_at": int(time.time()),
+        }
+        save_runtime(record)
+        try:
+            for name, image in IMAGES.items():
+                command(["/usr/bin/podman", "load", "--input", f"/usr/share/atls/images/{name}-arm64.oci"], timeout=180)
+                command(["/usr/bin/podman", "image", "inspect", image], timeout=15)
+            for name, filename in SECRETS.items():
+                command(["/usr/bin/podman", "secret", "create", name, str(SEARCH / "tls" / filename)])
+            for name in ("opensearch", "vector"):
+                (ETC / name).mkdir(mode=0o755)
+                os.chmod(ETC / name, 0o755)
+            files = {"opensearch/opensearch.yml": (SEARCH / "opensearch.yml").read_text()}
+            if listener_protocols(config):
+                for filename in ("envelope.yaml", "search-sink.yaml"):
+                    files[f"vector/{filename}"] = (VECTOR_ASSETS / filename).read_text().replace(
+                        "max_size: 536870912", f'max_size: {budgets(config)["buffers"] * 4 // 5}')
+                for protocol in listener_protocols(config):
+                    filename = f"syslog-{protocol}.yaml"
+                    files[f"vector/{filename}"] = (VECTOR_ASSETS / filename).read_text().replace(
+                        "127.0.0.1:514", f'{config["ingest_address"]}:514')
+            for relative, text in files.items():
+                atomic_write(ETC / relative, text, 0o644)
+            record["files"] = {relative: hashlib.sha256(text.encode()).hexdigest() for relative, text in files.items()}
+            save_runtime(record)
+            atomic_write(ETC / "enrolled", "")
+            atomic_write(ETC / "opensearch/ready", "")
+            command(["/usr/bin/systemctl", "daemon-reload"])
+            command(["/usr/bin/systemctl", "start", "atls-opensearch.service"])
+            wait_search(initialized=False)
+            bootstrap_search(record)
+            wait_search(initialized=True)
+            for resource, filename in (
+                ("_plugins/_ism/policies/atls-retention", "retention-policy.json"),
+                ("_index_template/atls-logs", "log-template.json"),
+                ("atls-logs-000001", "bootstrap-index.json"),
+            ):
+                atls_search.api(SEARCH, "PUT", resource, json.loads((SEARCH / filename).read_text()))
+            installed = mapping(atls_search.api(SEARCH, "GET", "_plugins/_ism/policies/atls-retention"), "Installed policy")
+            policy = mapping(installed.get("policy"), "Installed retention")
+            expected_policy = mapping(json.loads((SEARCH / "retention-policy.json").read_text())["policy"], "Expected retention")
+            if policy.get("states") != expected_policy["states"]:
+                raise SetupError("Installed retention policy does not match the prepared policy")
+            aliases = mapping(atls_search.api(SEARCH, "GET", "_alias/atls-logs-write"), "Write alias")
+            index = mapping(aliases.get("atls-logs-000001"), "Initial index")
+            alias = mapping(mapping(index.get("aliases"), "Initial aliases").get("atls-logs-write"), "Initial writer")
+            if alias.get("is_write_index") is not True:
+                raise SetupError("Initial index is not the log write alias")
+            if listener_protocols(config):
+                atomic_write(ETC / "vector/ready", "")
+                command(["/usr/bin/systemctl", "start", "atls-vector.service"])
+                wait_vector(config)
+            ingress(config, True, permanent=True)
+            ingress(config, True)
+            record.update(phase="ready", guardrail_level="normal")
+            save_runtime(record)
+            atomic_write(ETC / "runtime-ready", "")
+            command(["/usr/bin/systemctl", "start", "atls-guardrails.timer"])
+            return runtime_status()
+        except (SetupError, ValueError, OSError, urllib.error.URLError) as error:
+            record.update(phase="failed", error=str(error))
+            cleanup_errors = []
+            for operation in (
+                lambda: command(["/usr/bin/systemctl", "stop", "atls-vector.service", "atls-opensearch.service"]),
+                lambda: ingress(config, False), lambda: ingress(config, False, permanent=True),
+            ):
+                try:
+                    operation()
+                except (SetupError, OSError) as cleanup_error:
+                    cleanup_errors.append(str(cleanup_error))
+            record["cleanup_errors"] = cleanup_errors
+            save_runtime(record)
+            raise SetupError(f"{error}" + (f"; cleanup failed: {cleanup_errors}" if cleanup_errors else "")) from error
+    finally:
+        os.close(lock)
+
+
+def guard_runtime(*, boot: bool = False) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Runtime control is allowed only on an enrolled bootc appliance")
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record = runtime_record()
+        if record.get("phase") not in ("ready", "preservation"):
+            raise SetupError("Runtime activation is incomplete; recovery inspection is required")
+        try:
+            config = runtime_configuration(record)
+            percent = max(usage_percent(config).values())
+            paused = percent >= 90 or (record["phase"] == "preservation" and percent >= 75)
+            if boot:
+                ingress(config, False)
+                command(["/usr/bin/systemctl", "start", "atls-opensearch.service"])
+                wait_search(initialized=True)
+            if paused:
+                command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+                ingress(config, False)
+            elif listener_protocols(config):
+                if config["ingest_address"] not in inventory()["ingest_addresses"]:
+                    raise SetupError("Planned ingest address is no longer assigned")
+                command(["/usr/bin/systemctl", "start", "atls-vector.service"])
+                if boot or record["phase"] == "preservation":
+                    wait_vector(config)
+                ingress(config, True)
+            level = "preservation" if paused else ("critical" if percent >= 80 else "warning" if percent >= 70 else "normal")
+            if level != record.get("guardrail_level"):
+                print(f"ATLS disk guardrail: {level}; peak usage {percent:.1f}%; ingest paused={paused}", file=sys.stderr)
+            record.update(phase="preservation" if paused else "ready", guardrail_level=level)
+            save_runtime(record)
+            return runtime_status()
+        except (SetupError, ValueError, OSError) as error:
+            command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+            record.update(phase="failed", error=str(error))
+            save_runtime(record)
+            raise
+    finally:
+        os.close(lock)
+
+
+def prepare_storage(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Disk preparation is allowed only on an enrolled bootc appliance, never a build host")
+    request = mapping(value, "Storage preparation")
+    if set(request) != {"configuration", "preview_id", "confirmation"}:
+        raise SetupError("Storage preparation has missing or unknown fields")
+    config = configuration(request["configuration"])
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if STATE.exists():
+            raise SetupError("Storage journal already exists; inspect storage status instead of repeating disk preparation")
+        host = inventory()
+        plan = preview(config, host)
+        authorization = mapping(plan["provisioning"], "Storage confirmation")
+        if (not plan["resource_checks_passed"] or request["preview_id"] != authorization["preview_id"] or
+                request["confirmation"] != authorization["confirmation_phrase"]):
+            raise SetupError("Blocked, stale, or unconfirmed storage plan; preview and explicitly confirm again")
+        disk = next(disk for disk in host["disks"] if disk["path"] == config["data_disk"])
+        fd = os.open(disk["path"], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert_disk_identity(disk, fd)
+            # Re-probe after taking the device lock; never force-wipe signatures.
+            if mapping(run_json(["/usr/sbin/wipefs", "--json", "--no-act", "--", disk["path"]]),
+                       "Disk signatures").get("signatures") != []:
+                raise SetupError("Disk is not empty")
+            if VG in command(["/usr/sbin/vgs", "--noheadings", "-o", "vg_name"], timeout=15).split():
+                raise SetupError("Reserved volume-group name already exists")
+            if named_volumes() & {"atls-opensearch-data", "atls-vector-data"}:
+                raise SetupError("Reserved Podman volumes already exist; inspect and preserve their data before setup")
+            original_fstab = FSTAB.read_text()
+            if FSTAB.is_symlink() or "# BEGIN ATLS STORAGE" in original_fstab:
+                raise SetupError("Existing or redirected storage mount configuration requires review")
+            for pool in ("search", "buffers"):
+                path = pool_path(pool)
+                if path.exists() or path.is_symlink() or str(path) in original_fstab:
+                    raise SetupError(f"Storage destination already exists: {path}")
+            STATE.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(STATE.parent, 0o700)
+            state: dict[str, object] = {
+                "schema_version": 1, "phase": "preparing", "configuration": config,
+                "disk_identity": disk, "preview_id": request["preview_id"],
+                "audit_uid": Path("/proc/self/loginuid").read_text().strip(),
+            }
+            save_state(state)
+            atomic_write(STATE.parent / "fstab.before", original_fstab)
+
+            def step(name: str, args: list[str]) -> str:
+                assert_disk_identity(disk, fd)
+                state["step"] = name
+                save_state(state)
+                return command(args)
+
+            try:
+                step("creating-physical-volume", [
+                    "/usr/sbin/pvcreate", "--devices", disk["path"], "--zero", "y", disk["path"],
+                ])
+                step("creating-volume-group", [
+                    "/usr/sbin/vgcreate", "--devices", disk["path"], "--physicalextentsize", "4M", VG, disk["path"],
+                ])
+                uuids: dict[str, str] = {}
+                for pool, project, owner in (("search", 100, 1000), ("buffers", 101, 65532)):
+                    budget = budgets(config)[pool]
+                    device = f"/dev/{VG}/{pool}"
+                    step(f"creating-{pool}-volume", [
+                        "/usr/sbin/lvcreate", "--name", pool, "--size", f"{volume_bytes(budget)}B",
+                        "--devices", disk["path"], "--wipesignatures", "n", VG, disk["path"],
+                    ])
+                    step(f"formatting-{pool}", ["/usr/sbin/mkfs.xfs", device])
+                    uuids[pool] = str(uuid.UUID(command([
+                        "/usr/sbin/blkid", "-p", "-s", "UUID", "-o", "value", device,
+                    ]).strip()))
+                    mount = pool_path(pool)
+                    mount.mkdir(parents=True, mode=0o755)
+                    step(f"mounting-{pool}", [
+                        "/usr/bin/mount", "-t", "xfs", "-o", "nodev,nosuid,noexec,prjquota", device, str(mount),
+                    ])
+                    data = mount / "data"
+                    data.mkdir(mode=0o750)
+                    step(f"assigning-{pool}-project", [
+                        "/usr/sbin/xfs_quota", "-x", "-c", f"project -s -p {data} {project}", str(mount),
+                    ])
+                    block_size = os.statvfs(mount).f_frsize
+                    hard_limit_kib = budget // block_size * block_size // 1024
+                    step(f"limiting-{pool}", [
+                        "/usr/sbin/xfs_quota", "-x", "-c",
+                        f"limit -p bhard={hard_limit_kib}k {project}",
+                        str(mount),
+                    ])
+                    quota_valid(pool, budget, project)
+                    space = os.statvfs(mount)
+                    if space.f_bavail * space.f_frsize < budget:
+                        raise SetupError(f"{pool}: formatted filesystem has insufficient usable capacity")
+                    os.chown(data, owner, owner)
+                state["filesystem_uuids"] = uuids
+                state["step"] = "persisting-mounts"
+                save_state(state)
+                if FSTAB.read_text() != original_fstab:
+                    raise SetupError("fstab changed during preparation; refusing to overwrite concurrent edits")
+                atomic_write(FSTAB, original_fstab.rstrip() + "\n\n" + fstab_block(uuids), stat.S_IMODE(FSTAB.stat().st_mode))
+                command(["/usr/sbin/restorecon", str(FSTAB)])
+                command(["/usr/bin/systemctl", "daemon-reload"])
+                state["phase"] = "ready"
+                save_state(state)
+                result = storage_status()
+                atomic_write(Path("/etc/atls/storage-ready"), "")
+                return result
+            except (SetupError, ValueError, OSError) as error:
+                state["phase"] = "failed"
+                state["error"] = str(error)
+                try:
+                    save_state(state)
+                except OSError as journal_error:
+                    raise SetupError(f"{error}; also failed to persist failure journal: {journal_error}") from error
+                raise
+        finally:
+            os.close(fd)
+    finally:
+        os.close(lock)
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise SetupError(f"Duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def main() -> int:
+    try:
+        if sys.argv[1:] == ["inventory"]:
+            response = {**inventory(), "profiles": {key: asdict(value) for key, value in PROFILES.items()}}
+        elif sys.argv[1:] in (["preview"], ["prepare-storage"], ["prepare-search"], ["activate-runtime"],
+                              ["install-dashboards"], ["replace-certificate"], ["renew-certificate"],
+                              ["register-cockpit-certificate"]):
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required for setup operations")
+            limit = 4_200_000 if sys.argv[1] == "replace-certificate" else 16384
+            request = sys.stdin.buffer.read(limit + 1)
+            if len(request) > limit:
+                raise SetupError("Configuration exceeds the allowed size")
+            value = json.loads(request, object_pairs_hook=unique_fields)
+            if sys.argv[1] == "preview":
+                response = preview(configuration(value), inventory())
+            elif sys.argv[1] == "prepare-storage":
+                response = prepare_storage(value)
+            elif sys.argv[1] == "prepare-search":
+                response = prepare_search(value)
+            elif sys.argv[1] == "activate-runtime":
+                response = activate_runtime(value)
+            elif sys.argv[1] == "replace-certificate":
+                response = replace_certificate(value)
+            elif sys.argv[1] == "renew-certificate":
+                response = renew_certificate(value)
+            elif sys.argv[1] == "register-cockpit-certificate":
+                response = register_cockpit_certificate(value)
+            else:
+                response = install_dashboards(value)
+        elif sys.argv[1:] == ["renew-certificates"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required for certificate renewal")
+            response = renew_certificates()
+        elif sys.argv[1:] == ["certificates-status"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify certificates")
+            response = certificates_status()
+        elif sys.argv[1:] == ["dashboards-status"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify Dashboards")
+            response = dashboards_status()
+        elif sys.argv[1:] == ["start-dashboards"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required for Dashboards startup")
+            response = start_dashboards()
+        elif sys.argv[1:] in (["runtime-status"], ["guard-runtime"], ["start-runtime"]):
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required for runtime operations")
+            response = runtime_status() if sys.argv[1] == "runtime-status" else guard_runtime(boot=sys.argv[1] == "start-runtime")
+        elif sys.argv[1:] == ["search-status"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify search configuration")
+            response = search_status()
+        elif sys.argv[1:] in (["storage-status"], ["check-storage"]):
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify storage")
+            response = storage_status()
+            if sys.argv[1] == "check-storage" and not response["ready"]:
+                raise SetupError("Dedicated storage is not ready; inspect the storage journal")
+        else:
+            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate")
+        print(json.dumps(response))
+        return 0
+    except (SetupError, ValueError, OSError) as error:
+        print(f"ATLS setup: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

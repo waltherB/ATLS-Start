@@ -1,0 +1,21 @@
+# Opt-in for any sender. The controller must select an ingest address.
+sources:
+  syslog_tcp:
+    type: socket
+    mode: tcp
+    address: "127.0.0.1:514"
+    connection_limit: 32
+    shutdown_timeout_secs: 5
+    framing:
+      method: octet_counting
+      octet_counting:
+        max_length: 65536
+    decoding:
+      codec: bytes
+
+transforms:
+  ingest_tcp:
+    type: remap
+    inputs:
+      - syslog_tcp
+    source: '.atls_transport = "syslog_tcp"'

@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    printf 'Usage: %s <container|iso|qcow2|vmdk>\n' "$0" >&2
+}
+
+fail() {
+    printf 'Error: %s\n' "$1" >&2
+    exit 1
+}
+
+if [[ $# != 1 ]]; then
+    usage
+    exit 2
+fi
+
+kind=$1
+case "$kind" in
+    container|iso|qcow2|vmdk) ;;
+    *) usage; exit 2 ;;
+esac
+
+command -v podman >/dev/null || fail "Podman is required"
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+arch=$(podman info --format '{{.Host.Arch}}') || fail "cannot inspect the Podman host"
+
+case "$arch" in
+    amd64)
+        fail "AMD64 is deferred; the console-enrollment image currently requires ARM64" ;;
+    arm64)
+        base_digest=fb2022bcbbaab5b3568ec64f43e7340f849676dc284c00c722a21e3e420bfe34
+        builder_digest=b6b1398d529c8cfb2f36c6d44bde20caab789955a1e3eabf13dee23366c6f5e0
+        ;;
+    *) fail "unsupported Podman host architecture: $arch" ;;
+esac
+
+base_image="registry.redhat.io/rhel10/rhel-bootc@sha256:$base_digest"
+builder_image="registry.redhat.io/rhel10/bootc-image-builder@sha256:$builder_digest"
+image="localhost/atls-simple-foundation:dev-$arch"
+
+if [[ $kind == container ]]; then
+    mkdir -p "$project_dir/.cache/images"
+    for application in cockpit opensearch vector dashboards; do
+        case "$application" in
+            cockpit) application_image="quay.io/cockpit/ws@sha256:74a49f766f55b2aaaf9d23c9b25aaa5763ddbc941ca6087fcecac24cf98cd909" ;;
+            opensearch) application_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a" ;;
+            vector) application_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25" ;;
+            dashboards) application_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd" ;;
+        esac
+        podman image exists "$application_image" ||
+            fail "pull the pinned $application image first: podman pull $application_image"
+        image_id=$(podman image inspect --format '{{.Id}}' "$application_image")
+        [[ $image_id =~ ^[0-9a-f]{64}$ ]] || fail "cannot identify the pinned $application image"
+        archive="$project_dir/.cache/images/$application-arm64.oci"
+        # A digest-named Docker manifest cannot survive OCI archive conversion under that name.
+        podman save --format oci-archive --output "$archive" "$image_id"
+        [[ -s $archive ]] || fail "$application image export did not produce an offline archive"
+    done
+    podman build --build-arg "BASE_IMAGE=$base_image" \
+        --file "$project_dir/Containerfile" --tag "$image" "$project_dir"
+    printf '\nBuilt development foundation: %s\n' "$image"
+    printf 'This image is not an operational log appliance.\n'
+    exit 0
+fi
+
+[[ $(uname -s) == Linux ]] || fail "disk builds must run on a native Linux host"
+[[ $(id -u) == 0 ]] || fail "disk builds require rootful Podman; rerun as root"
+podman image exists "$image" || fail "build the foundation container using rootful Podman first"
+graph_root=$(podman info --format '{{.Store.GraphRoot}}') || fail "cannot determine Podman storage"
+[[ -d $graph_root && $graph_root != *:* ]] || fail "unsupported Podman storage path"
+
+output_root="${ATLS_OUTPUT_ROOT:-$project_dir/output}"
+mkdir -p -- "$output_root"
+output_root=$(cd -- "$output_root" && pwd -P)
+[[ $output_root != *:* ]] || fail "output path cannot contain a colon"
+output="$output_root/$arch-$kind"
+mkdir -- "$output" || fail "output directory already exists or cannot be created: $output"
+
+printf 'Building a development-only %s image in %s\n' "$kind" "$output"
+printf 'Console enrollment enables development SSH/Cockpit access, not logging services.\n'
+podman run --rm --privileged --security-opt label=type:unconfined_t \
+    --volume "$output:/output" \
+    --volume "$project_dir/image-builder.toml:/config.toml:ro" \
+    --volume "$graph_root:/var/lib/containers/storage" \
+    "$builder_image" --type "$kind" "$image"
+case "$kind" in
+    iso) artifact="$output/bootiso/install.iso" ;;
+    qcow2) artifact="$output/qcow2/disk.qcow2" ;;
+    vmdk) artifact="$output/vmdk/disk.vmdk" ;;
+esac
+[[ -s $artifact ]] || fail "builder did not produce the expected artifact: $artifact"
+printf '\nBuilder completed: %s\n' "$artifact"

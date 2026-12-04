@@ -1,0 +1,12 @@
+sources:
+  test_input:
+    type: stdin
+    decoding:
+      codec: bytes
+
+transforms:
+  ingest_test:
+    type: remap
+    inputs:
+      - test_input
+    source: '.atls_transport = "syslog_tls"'

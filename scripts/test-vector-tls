@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+node_image="docker.io/library/node@sha256:dbfc182a6fa77abdfded8170166d26879e4ed30401683c2e46f1acd5ba55805d"
+for tool in podman openssl; do
+    command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
+done
+[[ $(id -u) != 0 ]] || { echo "Run the TLS tests with rootless Podman" >&2; exit 1; }
+[[ $(podman info --format '{{.Host.Arch}}') == arm64 ]] || {
+    echo "This test currently requires an ARM64 Podman host" >&2
+    exit 1
+}
+for image in "$vector_image" "$node_image"; do
+    podman image exists "$image" || {
+        printf 'Pull the pinned test image first: podman pull %s\n' "$image" >&2
+        exit 1
+    }
+done
+
+umask 077
+work=$(mktemp -d)
+container=""
+client=""
+cleanup() {
+    status=$?
+    trap - EXIT
+    if [[ -n $client ]]; then
+        podman rm -f "$client" >/dev/null || status=1
+    fi
+    if [[ -n $container ]]; then
+        podman logs "$container" >"$work/vector.log" 2>&1 || status=1
+        if [[ $status != 0 ]]; then
+            tail -n 40 "$work/vector.log" >&2
+        fi
+        podman rm -f "$container" >/dev/null || status=1
+    fi
+    rm -f -- "$work/ca.key" "$work/ca.crt" "$work/ca.srl" "$work/syslog-ca.crt" \
+        "$work/server.key" "$work/server.csr" "$work/server.crt" \
+        "$work/client.key" "$work/client.csr" "$work/client.crt" \
+        "$work/untrusted.key" "$work/untrusted.crt" "$work/openssl.log" \
+        "$work/vector.log" "$work/output/events.jsonl"
+    rmdir -- "$work/output" "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$work/output"
+
+make_certificates() {
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+        -subj /CN=ATLS-Test-CA -addext basicConstraints=critical,CA:TRUE \
+        -keyout "$work/ca.key" -out "$work/ca.crt" || return
+    for name in server client; do
+        if [[ $name == server ]]; then
+            usage=serverAuth
+        else
+            usage=clientAuth
+        fi
+        openssl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=$name" \
+            -addext subjectAltName=DNS:localhost -addext "extendedKeyUsage=$usage" \
+            -keyout "$work/$name.key" -out "$work/$name.csr" || return
+        openssl x509 -req -sha256 -days 1 -in "$work/$name.csr" \
+            -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
+            -copy_extensions copy -out "$work/$name.crt" || return
+    done
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+        -subj /CN=Untrusted-Test-Client -keyout "$work/untrusted.key" \
+        -out "$work/untrusted.crt"
+}
+if ! make_certificates >"$work/openssl.log" 2>&1; then
+    tail -n 20 "$work/openssl.log" >&2
+    exit 1
+fi
+cp "$work/ca.crt" "$work/syslog-ca.crt"
+
+for framing in character_delimited octet_counting; do
+    configs=(--config /component/envelope.yaml --config /tests/tls-output.yaml)
+    if [[ $framing == octet_counting ]]; then
+        configs+=(--config /tests/octet-framing.yaml)
+    else
+        configs+=(--config /component/syslog-tls.yaml)
+    fi
+    container=$(podman run -d --pull=never --network none --memory 256m \
+        --security-opt label=disable \
+        --volume "$project_dir/components/vector:/component:ro" \
+        --volume "$project_dir/tests/vector:/tests:ro" \
+        --volume "$work:/run/atls/tls:ro" \
+        --volume "$work/output:/output:rw" \
+        "$vector_image" --internal-log-rate-limit 0 "${configs[@]}")
+    client=$(podman create --pull=never --network "container:$container" --memory 256m \
+        --security-opt label=disable --env "FRAMING=$framing" \
+        --volume "$project_dir/tests/vector:/tests:ro" \
+        --volume "$work:/certs:ro" \
+        --volume "$work/output:/output:ro" \
+        "$node_image" node --test /tests/tls.test.cjs)
+    podman start -a "$client"
+    [[ $(podman inspect --format '{{.State.ExitCode}}' "$client") == 0 ]] || exit 1
+    podman rm "$client" >/dev/null
+    client=""
+    podman logs "$container" >"$work/vector.log" 2>&1
+    if [[ $framing == octet_counting ]]; then
+        grep -q 'Frame length limit exceeded' "$work/vector.log"
+        grep -q 'Unable to decode message as UTF8' "$work/vector.log"
+    else
+        grep -q 'Discarding frame larger than max_length' "$work/vector.log"
+    fi
+    podman stop -t 10 "$container" >/dev/null
+    podman rm "$container" >/dev/null
+    container=""
+    rm -- "$work/output/events.jsonl"
+done
+echo "TLS framing, payload, certificate rejection, and size-limit tests passed"

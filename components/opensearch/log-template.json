@@ -1,0 +1,30 @@
+{
+  "index_patterns": ["atls-logs-*"],
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "event_id": { "type": "keyword" },
+        "received_at": { "type": "date" },
+        "source_address": { "type": "keyword" },
+        "transport": { "type": "keyword" },
+        "original_payload_base64": { "type": "binary" },
+        "parse_status": { "type": "keyword" },
+        "syslog": {
+          "properties": {
+            "message": { "type": "text" },
+            "hostname": { "type": "keyword" },
+            "appname": { "type": "keyword" },
+            "timestamp": { "type": "date" },
+            "facility": { "type": "keyword" },
+            "severity": { "type": "keyword" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,32 @@
+transforms:
+  raw_envelope:
+    type: remap
+    inputs:
+      - ingest_*
+    source: |
+      raw = .message
+      peer = .host
+      transport = string!(.atls_transport)
+      parsed, parse_error = parse_syslog(raw)
+
+      . = {
+        "event_id": uuid_v4(),
+        "received_at": now(),
+        "source_address": peer,
+        "transport": transport,
+        "original_payload_base64": encode_base64!(raw)
+      }
+
+      if parse_error == null {
+        .parse_status = "parsed"
+        .syslog = {
+          "message": parsed.message,
+          "hostname": parsed.hostname,
+          "appname": parsed.appname,
+          "timestamp": parsed.timestamp,
+          "facility": parsed.facility,
+          "severity": parsed.severity
+        }
+      } else {
+        .parse_status = "unparsed"
+      }

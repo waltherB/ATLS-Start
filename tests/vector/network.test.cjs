@@ -1,0 +1,92 @@
+const assert = require("node:assert/strict");
+const dgram = require("node:dgram");
+const net = require("node:net");
+const { setTimeout: delay } = require("node:timers/promises");
+const { test } = require("node:test");
+const { events, waitForEvents } = require("./events.cjs");
+
+function sendTcp(chunks) {
+    return new Promise((resolve, reject) => {
+        const socket = net.connect(514, "127.0.0.1");
+        socket.setTimeout(8000, () => socket.destroy(new Error("TCP exchange timed out")));
+        socket.on("error", reject);
+        socket.on("close", resolve);
+        socket.once("connect", async () => {
+            for (const chunk of chunks) {
+                if (socket.destroyed) return;
+                socket.write(chunk);
+                await delay(10);
+            }
+            socket.end();
+        });
+    });
+}
+
+function sendUdp(payload) {
+    return new Promise((resolve, reject) => {
+        const socket = dgram.createSocket("udp4");
+        socket.on("error", reject);
+        socket.send(payload, 514, "127.0.0.1", error => {
+            socket.close();
+            if (error) reject(error);
+            else resolve();
+        });
+    });
+}
+
+function counted(payload) {
+    return Buffer.concat([Buffer.from(`${payload.length} `), payload]);
+}
+
+test("TCP and UDP share port 514 with correct framing and transport identity", { timeout: 30000 }, async () => {
+    let ready = false;
+    for (let attempt = 0; attempt < 50; attempt++) {
+        try {
+            await sendTcp([]);
+            ready = true;
+            break;
+        } catch (error) {
+            if (error.code !== "ECONNREFUSED") throw error;
+            await delay(100);
+        }
+    }
+    assert.ok(ready, "Vector TCP listener did not become ready");
+
+    const rfc5424 = Buffer.from("<34>1 2003-10-11T22:14:15.003Z host.example su 123 ID47 - login failed");
+    const rfc3164 = Buffer.from("<13>Dec  3 09:00:00 legacy app: legacy event");
+    const tcp = [
+        rfc5424, rfc3164,
+        Buffer.from("multibyte: \u00e6\u00f8\u00e5\nembedded newline"),
+        Buffer.alloc(65536, 0x78),
+    ];
+    const stream = Buffer.concat(tcp.map(counted));
+    await sendTcp([stream.subarray(0, 1), stream.subarray(1, 7), stream.subarray(7)]);
+    const newlineRecord = Buffer.from("newline-framed record");
+    await sendTcp([Buffer.concat([newlineRecord, Buffer.from("\n")])]);
+    tcp.push(newlineRecord);
+    await sendTcp([counted(Buffer.alloc(65537, 0x79))]);
+    const marker = Buffer.from("tcp-after-rejection");
+    await sendTcp([counted(marker)]);
+    tcp.push(marker);
+
+    const udp = [
+        rfc5424, rfc3164,
+        Buffer.from("one datagram\nwith embedded and trailing newline\n"),
+        Buffer.alloc(65507, 0x7a),
+    ];
+    for (const payload of udp) await sendUdp(payload);
+    const result = await waitForEvents(tcp.length + udp.length);
+    await delay(500);
+    assert.equal(events().length, tcp.length + udp.length,
+        "Oversized TCP frames must not emit partial events");
+    for (const [transport, expected] of [["syslog_tcp", tcp], ["syslog_udp", udp]]) {
+        const received = result.filter(event => event.transport === transport);
+        assert.deepEqual(received.map(event => event.original_payload_base64).sort(),
+            expected.map(payload => payload.toString("base64")).sort());
+        assert.ok(received.every(event => event.source_address === "127.0.0.1" &&
+            event.event_id && event.received_at));
+        const parsed = received.filter(event => event.parse_status === "parsed");
+        assert.equal(parsed.length, 2, "Both RFC 3164 and RFC 5424 must parse");
+        assert.ok(parsed.some(event => event.syslog.message === "login failed"));
+    }
+});

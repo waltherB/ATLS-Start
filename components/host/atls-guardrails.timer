@@ -1,0 +1,10 @@
+[Unit]
+Description=Check ATLS disk admission every minute
+ConditionPathExists=/etc/atls/runtime-ready
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

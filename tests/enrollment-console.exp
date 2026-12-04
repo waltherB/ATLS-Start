@@ -1,0 +1,59 @@
+#!/usr/bin/expect -f
+set timeout 90
+if {[llength $argv] != 1} {
+    puts stderr "Usage: expect tests/enrollment-console.exp image.qcow2"
+    exit 2
+}
+set image [file normalize [lindex $argv 0]]
+if {![file isfile $image]} {
+    puts stderr "QCOW2 image does not exist: $image"
+    exit 2
+}
+set work [exec mktemp -d]
+set qemu_pid ""
+set result_code [catch {
+    exec qemu-img create -q -f qcow2 -F qcow2 -b $image $work/test.qcow2
+    file copy /opt/homebrew/share/qemu/edk2-arm-vars.fd $work/vars.fd
+    spawn -noecho qemu-system-aarch64 -machine virt,accel=hvf -cpu host -smp 2 -m 2048 \
+        -drive if=pflash,format=raw,readonly=on,file=/opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+        -drive if=pflash,format=raw,file=$work/vars.fd \
+        -drive if=none,id=os,format=qcow2,file=$work/test.qcow2 \
+        -device virtio-blk-pci,drive=os -device virtio-gpu-pci \
+        -netdev user,id=net,restrict=on -device virtio-net-pci,netdev=net \
+        -nographic
+    set qemu_pid [exp_pid]
+    expect {
+        -re {Management IPv4 address .*: } {}
+        "login:" { error "Serial login started before enrollment" }
+        timeout { error "Enrollment prompt did not appear" }
+        eof { error "VM exited before enrollment" }
+    }
+    expect {
+        -timeout 15
+        "login:" { error "Serial login stole the console during enrollment" }
+        "ATLS Simple development enrollment" { error "Enrollment unexpectedly restarted" }
+        timeout {}
+        eof { error "VM exited while enrollment was waiting for input" }
+    }
+    send -- "\r"
+    expect {
+        -re {Trusted management IPv4 network .*: } {}
+        "login:" { error "Serial login consumed enrollment input" }
+        timeout { error "Enrollment did not accept console input" }
+        eof { error "VM exited before accepting console input" }
+    }
+} result]
+if {$qemu_pid ne ""} {
+    if {[catch {exec kill -TERM $qemu_pid} cleanup_error]} {
+        puts stderr "Could not terminate test VM: $cleanup_error"
+        set result_code 1
+    }
+    catch {close}
+    catch {wait}
+}
+file delete -force $work
+if {$result_code != 0} {
+    puts stderr $result
+    exit 1
+}
+puts "Enrollment retained the console through a 15-second pause and accepted input"

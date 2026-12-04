@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ATLS Simple</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="../base1/cockpit.js"></script>
+  <script defer src="app.js"></script>
+  <script defer src="setup.js"></script>
+  <script defer src="search.js"></script>
+  <script defer src="runtime.js"></script>
+  <script defer src="dashboards.js"></script>
+</head>
+<body>
+  <main>
+    <h1>ATLS Simple</h1>
+    <p>This is a development preview. Disk preparation is available only after explicit confirmation.
+      Logging requires separate, explicit activation. Optional modules are unavailable.</p>
+    <section aria-labelledby="setup-heading">
+      <h2 id="setup-heading">Dedicated-disk setup</h2>
+      <p>Review sizing, storage budgets, retention, and proposed listeners before provisioning.
+        Preview is read-only. Preparing storage irreversibly initializes the selected empty dedicated disk.</p>
+      <button id="setup-scan" type="button">Refresh hardware</button>
+      <button id="setup-storage-refresh" type="button">Check prepared storage</button>
+      <p id="setup-storage-status" role="status"></p>
+      <p id="setup-hardware" role="status"></p>
+      <form id="setup-form">
+        <fieldset id="setup-fields" disabled>
+          <legend>Proposed configuration</legend>
+          <label for="setup-profile">Sizing profile</label>
+          <select id="setup-profile" required></select>
+          <label for="setup-disk">Dedicated data disk (never the OS disk)</label>
+          <select id="setup-disk" required></select>
+          <label for="setup-retention">Search retention target in days</label>
+          <input id="setup-retention" type="number" min="1" max="3650" step="1" required>
+          <p>Capacity checks include one extra active-index day at the profile's raw daily rate
+            and a preliminary 2x search-size estimate.
+            This is not a measured retention or throughput guarantee.</p>
+          <label><input id="setup-tcp514" type="checkbox"> Propose plaintext syslog TCP 514</label>
+          <label><input id="setup-udp514" type="checkbox"> Propose plaintext syslog UDP 514 (best effort)</label>
+          <p>Both are disabled by default. When enabled on the selected ingest IPv4 address, they accept
+            any sender without an IP allowlist. Plaintext has no encryption or sender authentication:
+            any reachable sender can inject logs or consume ingest capacity.
+            SSH/Cockpit management restrictions are unchanged. TLS listener setup is not implemented yet.</p>
+          <label for="setup-ingest-address">Assigned ingest IPv4 address</label>
+          <select id="setup-ingest-address" disabled></select>
+          <p>Preview requires administrative access to inspect disk signatures.
+            It re-reads current hardware rather than trusting this form's inventory.</p>
+          <button type="submit">Validate setup plan</button>
+        </fieldset>
+      </form>
+      <p id="setup-error" role="alert"></p>
+      <section id="setup-plan" aria-labelledby="setup-plan-heading" hidden>
+        <h3 id="setup-plan-heading">Setup plan - not applied</h3>
+        <p id="setup-result" role="status"></p>
+        <ul id="setup-blockers"></ul>
+        <dl id="setup-summary"></dl>
+        <h4>Not applied</h4>
+        <ul id="setup-not-applied"></ul>
+        <div id="setup-prepare-controls" hidden>
+          <h4>Prepare this dedicated disk</h4>
+          <p>Warning: this creates LVM volumes and formats new XFS filesystems on the selected disk.
+            Any existing unrecognized data on that disk will be lost. This cannot be undone.
+            Search and buffer quotas will be enforced; archive capacity and headroom remain unallocated.
+            Logging and firewall ports will remain disabled.</p>
+          <p>Review the disk path and serial above. Type exactly: <code id="setup-phrase"></code></p>
+          <label for="setup-confirmation">Disk-erasure confirmation</label>
+          <input id="setup-confirmation" type="text" autocomplete="off" spellcheck="false">
+          <button id="setup-prepare" type="button">Prepare dedicated disk</button>
+        </div>
+      </section>
+    </section>
+    <section aria-labelledby="search-heading">
+      <h2 id="search-heading">Secure search preparation</h2>
+      <p>Prepare and verify the dedicated data disk first. This operation generates a private
+        appliance CA, separate node/bootstrap/ingest certificates, and two local search accounts.
+        No services, listeners, firewall rules or application-enrollment markers are enabled.</p>
+      <p>These are separate from your Cockpit password. Use different, unique passphrases of
+        15 to 128 characters and save them in your password manager. Only salted password hashes
+        are saved. Password reset and certificate rotation are not implemented yet.</p>
+      <button id="search-refresh" type="button">Check search configuration</button>
+      <p id="search-status" role="status"></p>
+      <form id="search-form">
+        <fieldset id="search-fields">
+          <legend>New local search credentials</legend>
+          <label for="search-administrator">searchadmin password (full search-cluster access)</label>
+          <input id="search-administrator" type="password" minlength="15" maxlength="128" autocomplete="new-password" required>
+          <label for="search-administrator-repeat">Confirm searchadmin password</label>
+          <input id="search-administrator-repeat" type="password" minlength="15" maxlength="128" autocomplete="new-password" required>
+          <label for="search-analyst">searchanalyst password (read-only appliance logs)</label>
+          <input id="search-analyst" type="password" minlength="15" maxlength="128" autocomplete="new-password" required>
+          <label for="search-analyst-repeat">Confirm searchanalyst password</label>
+          <input id="search-analyst-repeat" type="password" minlength="15" maxlength="128" autocomplete="new-password" required>
+          <label><input id="search-confirm" type="checkbox" required>
+            I saved these separate search credentials and understand that this prepares configuration only.</label>
+          <button type="submit">Prepare secure search configuration</button>
+        </fieldset>
+      </form>
+      <p id="search-error" role="alert"></p>
+    </section>
+    <section aria-labelledby="runtime-heading">
+      <h2 id="runtime-heading">Activate logging</h2>
+      <p>After preparing storage and secure search, this installs the saved configuration, local
+        search accounts, rollover and retention policies, then starts the bundled services offline.
+        Only the TCP/UDP 514 listeners selected in the saved disk plan are enabled.
+        New enabled plans accept any IPv4 sender on the selected address.
+        SSH/Cockpit restrictions are unchanged; search remains loopback-only.</p>
+      <p>Disk admission is checked every minute: warning at 70%, critical at 80%, ingest stops
+        at 90% and resumes only below 75%. Search remains available to reclaim eligible indexes.
+        Stopping ingest disconnects TCP senders; UDP can be lost. Hard quotas remain enforced.
+        This development version has no listener reconfiguration, password reset or certificate rotation.</p>
+      <button id="runtime-refresh" type="button">Check runtime and disk guardrails</button>
+      <p id="runtime-status" role="status"></p>
+      <form id="runtime-form">
+        <fieldset id="runtime-fields" disabled>
+          <legend>Confirm saved logging plan</legend>
+          <label for="runtime-confirmation">Type ACTIVATE LOGGING to enable the saved plan</label>
+          <input id="runtime-confirmation" type="text" autocomplete="off" spellcheck="false" required>
+          <button type="submit">Activate logging</button>
+        </fieldset>
+      </form>
+      <p id="runtime-error" role="alert"></p>
+    </section>
+    <section aria-labelledby="dashboards-heading">
+      <h2 id="dashboards-heading">OpenSearch Dashboards</h2>
+      <p>Install bundled Dashboards 3.9.0 after logging is active. Installation explicitly opens
+        public HTTPS on TCP 5601; enter a public DNS hostname with routing to this appliance.
+        Authentication and existing search data, accounts, retention and unrelated firewall rules
+        are preserved. Generated certificates are self-signed and are not trusted by browsers by default.</p>
+      <button id="dashboards-refresh" type="button">Check Dashboards installation</button>
+      <p id="dashboards-status" role="status"></p>
+      <p><a id="dashboards-link" target="_blank" rel="noopener noreferrer" hidden>Open OpenSearch Dashboards</a></p>
+      <form id="dashboards-form">
+        <fieldset id="dashboards-fields" disabled>
+          <legend>Confirm public installation</legend>
+          <label for="dashboards-hostname">Public DNS hostname routed to this appliance</label>
+          <input id="dashboards-hostname" type="text" autocomplete="off" spellcheck="false" required>
+          <label for="dashboards-confirmation">Type INSTALL PUBLIC DASHBOARDS to expose HTTPS on port 5601</label>
+          <input id="dashboards-confirmation" type="text" autocomplete="off" spellcheck="false" required>
+          <button type="submit">Install public Dashboards</button>
+        </fieldset>
+      </form>
+      <p id="dashboards-error" role="alert"></p>
+    </section>
+    <section aria-labelledby="certificates-heading">
+      <h2 id="certificates-heading">HTTPS certificates</h2>
+      <p>Generated Cockpit and Dashboards certificates are valid for 30 days and renew automatically
+        when fewer than seven days remain. Replacing a certificate with a customer certificate
+        disables automatic renewal for that service; it is never silently replaced.</p>
+      <button id="certificates-refresh" type="button">Check certificate status</button>
+      <p id="certificates-status" role="status"></p>
+      <form id="certificates-form">
+        <fieldset id="certificates-fields" disabled>
+          <legend>Replace a service certificate</legend>
+          <label for="certificates-service">Service</label>
+          <select id="certificates-service">
+            <option value="cockpit">Cockpit</option>
+            <option value="dashboards">OpenSearch Dashboards</option>
+          </select>
+          <label for="certificates-certificate">Certificate PEM or full chain</label>
+          <input id="certificates-certificate" type="file" accept=".crt,.cer,.pem" required>
+          <label for="certificates-key">Unencrypted private key PEM</label>
+          <input id="certificates-key" type="file" accept=".key,.pem" required>
+          <button type="submit">Validate and replace certificate</button>
+          <button id="certificates-renew" type="button">Renew generated certificate now</button>
+        </fieldset>
+      </form>
+      <p id="certificates-error" role="alert"></p>
+    </section>
+    <h2>Service status</h2>
+    <p>Active means systemd reports the service is active; it does not confirm application health.</p>
+    <button id="refresh" type="button">Refresh</button>
+    <table>
+      <thead><tr><th scope="col">Service</th><th scope="col">Status</th></tr></thead>
+      <tbody id="services"></tbody>
+    </table>
+    <p id="refresh-error" role="alert"></p>
+  </main>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "menu": {
+    "overview": {
+      "label": "ATLS Simple",
+      "path": "index.html",
+      "order": 35
+    }
+  }
+}

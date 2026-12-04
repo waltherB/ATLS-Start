@@ -1,0 +1,21 @@
+[Unit]
+Description=ATLS console administrator enrollment
+Wants=network-online.target firewalld.service getty-pre.target
+After=network-online.target firewalld.service
+Before=getty-pre.target
+ConditionPathExists=!/etc/atls/console-enrolled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/atls-enroll
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+TTYReset=yes
+TimeoutStartSec=infinity
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

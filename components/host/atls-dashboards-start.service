@@ -1,0 +1,13 @@
+[Unit]
+Description=ATLS verified Dashboards startup
+ConditionPathExists=/etc/atls/dashboards/ready
+Requires=atls-runtime.service
+After=atls-runtime.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/libexec/atls-setup start-dashboards
+TimeoutStartSec=240
+
+[Install]
+WantedBy=multi-user.target

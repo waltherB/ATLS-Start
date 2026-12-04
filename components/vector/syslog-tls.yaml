@@ -1,0 +1,30 @@
+# Development LF-framed template; not enabled in the image.
+sources:
+  syslog_tls:
+    type: socket
+    mode: tcp
+    address: "127.0.0.1:6514"
+    connection_limit: 32
+    tls_handshake_timeout_secs: 5
+    shutdown_timeout_secs: 5
+    framing:
+      method: character_delimited
+      character_delimited:
+        delimiter: "\n"
+        max_length: 65536
+        oversized_action: drop
+    decoding:
+      codec: bytes
+    tls:
+      enabled: true
+      crt_file: /run/atls/tls/server.crt
+      key_file: /run/atls/tls/server.key
+      ca_file: /run/atls/tls/syslog-ca.crt
+      verify_certificate: true
+
+transforms:
+  ingest_tls:
+    type: remap
+    inputs:
+      - syslog_tls
+    source: '.atls_transport = "syslog_tls"'

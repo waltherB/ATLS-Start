@@ -1,0 +1,15 @@
+[Unit]
+Description=ATLS verified application startup
+ConditionPathExists=/etc/atls/runtime-ready
+Wants=network-online.target
+Requires=firewalld.service
+After=network-online.target firewalld.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/libexec/atls-setup start-runtime
+RemainAfterExit=yes
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

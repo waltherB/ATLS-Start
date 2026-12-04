@@ -1,0 +1,6 @@
+Host *
+    StrictHostKeyChecking yes
+    GlobalKnownHostsFile /etc/cockpit/ssh_known_hosts
+    UserKnownHostsFile /dev/null
+    ForwardAgent no
+    ClearAllForwardings yes

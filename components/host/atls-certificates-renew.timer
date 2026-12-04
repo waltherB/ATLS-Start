@@ -1,0 +1,10 @@
+[Unit]
+Description=Check ATLS HTTPS certificate renewal daily
+ConditionPathExists=/etc/atls/console-enrolled
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1d
+
+[Install]
+WantedBy=timers.target

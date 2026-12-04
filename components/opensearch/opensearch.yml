@@ -1,0 +1,22 @@
+# Development backend template; not enabled in the appliance image.
+cluster.name: atls-simple
+node.name: atls-node
+network.host: 127.0.0.1
+http.port: 9200
+discovery.type: single-node
+
+plugins.security.allow_unsafe_democertificates: false
+plugins.security.allow_default_init_securityindex: false
+plugins.security.ssl.transport.pemcert_filepath: tls/node.crt
+plugins.security.ssl.transport.pemkey_filepath: tls/node.key
+plugins.security.ssl.transport.pemtrustedcas_filepath: tls/ca.crt
+plugins.security.ssl.transport.enforce_hostname_verification: true
+plugins.security.ssl.http.enabled: true
+plugins.security.ssl.http.pemcert_filepath: tls/node.crt
+plugins.security.ssl.http.pemkey_filepath: tls/node.key
+plugins.security.ssl.http.pemtrustedcas_filepath: tls/ca.crt
+plugins.security.ssl.http.clientauth_mode: OPTIONAL
+plugins.security.authcz.admin_dn:
+  - CN=atls-admin
+plugins.security.nodes_dn:
+  - CN=atls-node

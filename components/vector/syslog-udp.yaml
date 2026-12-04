@@ -1,0 +1,18 @@
+# Opt-in and best effort. One complete datagram is one event, including any LF.
+sources:
+  syslog_udp:
+    type: socket
+    mode: udp
+    address: "127.0.0.1:514"
+    max_length: 65536
+    framing:
+      method: bytes
+    decoding:
+      codec: bytes
+
+transforms:
+  ingest_udp:
+    type: remap
+    inputs:
+      - syslog_udp
+    source: '.atls_transport = "syslog_udp"'

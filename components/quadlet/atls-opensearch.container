@@ -1,0 +1,33 @@
+[Unit]
+Description=ATLS OpenSearch (ARM64 development)
+ConditionArchitecture=arm64
+ConditionPathExists=/etc/atls/enrolled
+ConditionPathExists=/etc/atls/opensearch/ready
+ConditionPathExists=/etc/atls/opensearch/opensearch.yml
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Container]
+Image=6363ec24ee7f784c1702b5c2f35700807d414de34c55c9f7a90e427f8f326c61
+Pull=never
+Network=host
+User=1000
+Group=1000
+DropCapability=all
+NoNewPrivileges=true
+Environment=DISABLE_INSTALL_DEMO_CONFIG=true
+Environment=OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m"
+Volume=/etc/atls/opensearch/opensearch.yml:/usr/share/opensearch/config/opensearch.yml:ro,Z
+Volume=atls-opensearch-data.volume:/usr/share/opensearch/data:Z
+Secret=atls-search-ca,type=mount,target=/usr/share/opensearch/config/tls/ca.crt,uid=1000,gid=1000,mode=0400
+Secret=atls-search-node-cert,type=mount,target=/usr/share/opensearch/config/tls/node.crt,uid=1000,gid=1000,mode=0400
+Secret=atls-search-node-key,type=mount,target=/usr/share/opensearch/config/tls/node.key,uid=1000,gid=1000,mode=0400
+LogDriver=journald
+
+[Service]
+ExecCondition=/usr/bin/python3 /usr/libexec/atls-setup check-storage
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=90
+MemoryMax=1536M

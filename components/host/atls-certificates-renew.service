@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew generated ATLS HTTPS certificates
+ConditionPathExists=/etc/atls/console-enrolled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/libexec/atls-setup renew-certificates
+TimeoutStartSec=300

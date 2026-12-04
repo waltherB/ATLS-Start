@@ -1,0 +1,12 @@
+[Unit]
+Description=ATLS OpenSearch persistent data
+ConditionPathExists=/etc/atls/storage-ready
+RequiresMountsFor=/var/lib/atls/data/search
+
+[Volume]
+VolumeName=atls-opensearch-data
+UID=1000
+GID=1000
+Type=none
+Device=/var/lib/atls/data/search/data
+Options=bind

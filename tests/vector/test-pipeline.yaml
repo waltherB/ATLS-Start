@@ -1,0 +1,48 @@
+sinks:
+  test_output:
+    type: console
+    inputs:
+      - raw_envelope
+    encoding:
+      codec: json
+
+tests:
+  - name: Valid syslog retains its original message
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          message: "<34>1 2003-10-11T22:14:15.003Z host.example su 123 ID47 - login failed"
+          host: "192.0.2.10:12345"
+          atls_transport: syslog_tls
+    outputs:
+      - extract_from: raw_envelope
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.original_payload_base64, encode_base64("<34>1 2003-10-11T22:14:15.003Z host.example su 123 ID47 - login failed"))
+              assert_eq!(.source_address, "192.0.2.10:12345")
+              assert_eq!(.transport, "syslog_tls")
+              assert_eq!(.parse_status, "parsed")
+              assert_eq!(.syslog.message, "login failed")
+              assert_eq!(.syslog.hostname, "host.example")
+              assert!(exists(.event_id))
+              assert!(exists(.received_at))
+
+  - name: Malformed syslog is kept
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          message: "not a syslog record"
+          host: "192.0.2.20:12345"
+          atls_transport: syslog_tcp
+    outputs:
+      - extract_from: raw_envelope
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.original_payload_base64, "bm90IGEgc3lzbG9nIHJlY29yZA==")
+              assert_eq!(.parse_status, "unparsed")
+              assert_eq!(.source_address, "192.0.2.20:12345")
+              assert_eq!(.transport, "syslog_tcp")
