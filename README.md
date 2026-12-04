@@ -106,6 +106,14 @@ image boots, installs offline, or is supported on a particular hypervisor.
 
 ## Testing the ARM64 logging preview
 
+The latest development test image is
+`output/logging-preview-v9/atls-simple-arm64-logging-preview.qcow2` with its
+adjacent SHA-256 checksum. Console enrollment, authenticated Cockpit access,
+and the archive and forensic page assets were checked in disposable VMs.
+Archive allocation and forensic delivery remain disabled; forensic destination
+preparation and the read-only archive storage preview are available for testing.
+This is not a production release or an in-place upgrade.
+
 The verified QCOW2 is
 `output/logging-preview-v6/atls-simple-arm64-logging-preview.qcow2`.
 Its SHA-256 checksum is in the adjacent `.qcow2.sha256` file.
