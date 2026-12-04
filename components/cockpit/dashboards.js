@@ -2,6 +2,7 @@
 
 (() => {
   const element = id => document.getElementById(`dashboards-${id}`);
+  const certificateElement = id => document.getElementById(`certificates-${id}`);
   const fields = element("fields");
   const refresh = element("refresh");
   const status = element("status");
@@ -61,9 +62,9 @@
   }
 
   function updateRenewButton() {
-    const service = element("certificates-service").value;
+    const service = certificateElement("service").value;
     const certificate = certificateState?.[service];
-    element("certificates-renew").disabled =
+    certificateElement("renew").disabled =
       !certificate?.replaceable || certificate.source !== "generated";
   }
 
@@ -87,12 +88,12 @@
         lines.push(`${service}: not configured`);
       }
     }
-    element("certificates-status").textContent = lines.join(". ");
-    element("certificates-fields").disabled =
+    certificateElement("status").textContent = lines.join(". ");
+    certificateElement("fields").disabled =
       !result.cockpit.replaceable && !result.dashboards.replaceable;
-    element("certificates-service").querySelector('option[value="cockpit"]').disabled =
+    certificateElement("service").querySelector('option[value="cockpit"]').disabled =
       !result.cockpit.replaceable;
-    element("certificates-service").querySelector('option[value="dashboards"]').disabled =
+    certificateElement("service").querySelector('option[value="dashboards"]').disabled =
       !result.dashboards.replaceable;
     updateRenewButton();
   }
@@ -139,8 +140,8 @@
     }
   });
 
-  const certificatesRefresh = element("certificates-refresh");
-  const certificatesError = element("certificates-error");
+  const certificatesRefresh = certificateElement("refresh");
+  const certificatesError = certificateElement("error");
   certificatesRefresh.addEventListener("click", async () => {
     certificatesRefresh.disabled = true;
     certificatesError.textContent = "";
@@ -148,32 +149,32 @@
       showCertificateStatus(await hostCommand("certificates-status"));
     } catch (problem) {
       certificateState = null;
-      element("certificates-fields").disabled = true;
+      certificateElement("fields").disabled = true;
       certificatesError.textContent = problem.message;
     } finally {
       certificatesRefresh.disabled = false;
     }
   });
 
-  element("certificates-service").addEventListener("change", updateRenewButton);
-  element("certificates-form").addEventListener("submit", async event => {
+  certificateElement("service").addEventListener("change", updateRenewButton);
+  certificateElement("form").addEventListener("submit", async event => {
     event.preventDefault();
     certificatesError.textContent = "";
-    const certificateFile = element("certificates-certificate").files[0];
-    const keyFile = element("certificates-key").files[0];
+    const certificateFile = certificateElement("certificate").files[0];
+    const keyFile = certificateElement("key").files[0];
     if (!certificateFile || !keyFile) {
       certificatesError.textContent = "Select both a certificate and a private key.";
       return;
     }
-    const certificateFields = element("certificates-fields");
+    const certificateFields = certificateElement("fields");
     certificateFields.disabled = true;
     try {
       const [certificate, privateKey] = await Promise.all([certificateFile.text(), keyFile.text()]);
       showCertificateStatus(await hostCommand("replace-certificate", {
-        service: element("certificates-service").value, certificate, private_key: privateKey
+        service: certificateElement("service").value, certificate, private_key: privateKey
       }));
-      element("certificates-certificate").value = "";
-      element("certificates-key").value = "";
+      certificateElement("certificate").value = "";
+      certificateElement("key").value = "";
     } catch (problem) {
       certificatesError.textContent = problem.message;
     } finally {
@@ -182,16 +183,16 @@
     }
   });
 
-  element("certificates-renew").addEventListener("click", async () => {
-    const service = element("certificates-service").value;
+  certificateElement("renew").addEventListener("click", async () => {
+    const service = certificateElement("service").value;
     certificatesError.textContent = "";
-    element("certificates-fields").disabled = true;
+    certificateElement("fields").disabled = true;
     try {
       showCertificateStatus(await hostCommand("renew-certificate", { service }));
     } catch (problem) {
       certificatesError.textContent = problem.message;
     } finally {
-      element("certificates-fields").disabled = false;
+      certificateElement("fields").disabled = false;
       updateRenewButton();
     }
   });

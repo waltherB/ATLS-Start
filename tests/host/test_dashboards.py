@@ -1,10 +1,13 @@
 import contextlib
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+import fcntl
 import io
 import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 import urllib.error
 from unittest import mock
@@ -29,7 +32,7 @@ class DashboardsSecurityTests(unittest.TestCase):
             "192.0.2.10", "logs.example.com", "a" * 64, "b" * 64,
         ))
         self.assertEqual(config["server.host"], "0.0.0.0")
-        self.assertEqual(config["server.publicBaseUrl"], "https://logs.example.com:5601")
+        self.assertNotIn("server.publicBaseUrl", config)
         self.assertTrue(config["server.ssl.enabled"])
         self.assertTrue(config["opensearch_security.cookie.secure"])
         self.assertEqual(config["opensearch_security.cookie.password"], "b" * 64)
@@ -144,6 +147,40 @@ class DashboardsSecurityTests(unittest.TestCase):
             })
             renew.assert_called_once_with("cockpit")
             self.assertEqual(status.call_count, 2)
+
+    def test_automatic_renewal_waits_for_an_in_progress_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as stack:
+            lock_path = Path(temporary) / "setup.lock"
+            held_lock = stack.enter_context(lock_path.open("w"))
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            original_open, original_flock = os.open, fcntl.flock
+            attempted = threading.Event()
+
+            def open_lock(path, flags, mode):
+                return original_open(lock_path if path == "/run/atls-setup.lock" else path, flags, mode)
+
+            def acquire_lock(fd, operation):
+                attempted.set()
+                return original_flock(fd, operation)
+
+            stack.enter_context(mock.patch.object(atls_setup.os, "open", side_effect=open_lock))
+            stack.enter_context(mock.patch.object(atls_setup.fcntl, "flock", side_effect=acquire_lock))
+            status = stack.enter_context(mock.patch.object(
+                atls_setup, "certificates_status",
+                return_value={"cockpit": {"configured": False}, "dashboards": {"configured": False}},
+            ))
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(atls_setup.renew_certificates)
+                try:
+                    self.assertTrue(attempted.wait(2))
+                    with self.assertRaises(TimeoutError):
+                        future.result(timeout=0.2)
+                    status.assert_not_called()
+                finally:
+                    original_flock(held_lock, fcntl.LOCK_UN)
+                self.assertEqual(future.result(timeout=2), {
+                    "renewed": [], "skipped": ["cockpit", "dashboards"],
+                })
 
     def test_certificate_bundle_cannot_include_a_private_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as stack:

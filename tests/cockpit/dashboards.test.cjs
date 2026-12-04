@@ -2,19 +2,16 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
 function fixture() {
   const elements = new Map();
   const certificateOptions = { cockpit: { disabled: false }, dashboards: { disabled: false } };
-  for (const id of [
-    "form", "fields", "status", "error", "refresh", "confirmation", "hostname", "link",
-    "certificates-refresh", "certificates-status", "certificates-form", "certificates-fields",
-    "certificates-service", "certificates-certificate", "certificates-key", "certificates-renew",
-    "certificates-error"
-  ]) {
-    elements.set(`dashboards-${id}`, {
+  const html = fs.readFileSync(path.join(path.dirname(process.env.DASHBOARDS_JS), "index.html"), "utf8");
+  for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
+    elements.set(id, {
       value: "", disabled: false, textContent: "", hidden: false, href: "", files: [],
       querySelector(selector) {
         return selector.includes("dashboards") ? certificateOptions.dashboards : certificateOptions.cockpit;
@@ -22,7 +19,7 @@ function fixture() {
       addEventListener(name, callback) { this[name] = callback; }
     });
   }
-  elements.get("dashboards-certificates-service").value = "cockpit";
+  elements.get("certificates-service").value = "cockpit";
   const requests = [];
   let current = {
     enabled: false, phase: "unconfigured", installation_available: true,
@@ -47,7 +44,7 @@ function fixture() {
         return Promise.resolve(JSON.stringify(current));
       if (args[1] === "certificates-status")
         return Promise.resolve(JSON.stringify(certificates));
-      assert.equal(args[1], "install-dashboards");
+      assert.ok(["install-dashboards", "replace-certificate", "renew-certificate"].includes(args[1]));
       let respond;
       let reject;
       const process = new Promise((resolve, fail) => { respond = resolve; reject = fail; });
@@ -56,16 +53,16 @@ function fixture() {
       process.input = text => {
         requests.at(-1).payload = JSON.parse(text);
         if (failure) reject(new Error("exit 2"));
-        else respond(JSON.stringify(current));
+        else respond(JSON.stringify(args[1] === "install-dashboards" ? current : certificates));
       };
       return process;
     }
   };
   vm.runInNewContext(fs.readFileSync(process.env.DASHBOARDS_JS, "utf8"), {
-    document: { getElementById: id => elements.get(id) }, cockpit
+    document: { getElementById: id => elements.get(id) ?? null }, cockpit
   });
   return {
-    get: id => elements.get(`dashboards-${id}`), requests,
+    get: id => elements.get(id.startsWith("certificates-") ? id : `dashboards-${id}`), requests,
     option: service => certificateOptions[service],
     status(value) { current = value; }, fail(message) { failure = message; },
     submit() { return elements.get("dashboards-form").submit({ preventDefault() {} }); }
@@ -105,6 +102,22 @@ test("certificate status shows expiry and never offers auto-renewal for customer
   await app.get("certificates-service").change();
   assert.equal(app.get("certificates-renew").disabled, true);
   assert.equal(app.option("dashboards").disabled, false);
+});
+
+test("certificate replacement and renewal use the page controls", async () => {
+  const app = fixture();
+  await app.get("certificates-refresh").click();
+  app.get("certificates-certificate").files = [{ text: async () => "certificate" }];
+  app.get("certificates-key").files = [{ text: async () => "private key" }];
+  await app.get("certificates-form").submit({ preventDefault() {} });
+  assert.deepEqual(app.requests[1], {
+    action: "replace-certificate",
+    payload: { service: "cockpit", certificate: "certificate", private_key: "private key" }
+  });
+  await app.get("certificates-renew").click();
+  assert.deepEqual(app.requests[2], {
+    action: "renew-certificate", payload: { service: "cockpit" }
+  });
 });
 
 test("status exposes a verified endpoint and blocks recovery retries", async () => {

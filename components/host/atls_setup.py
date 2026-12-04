@@ -1170,10 +1170,7 @@ def renew_one_certificate(service: str) -> dict[str, object]:
 def renew_certificates() -> dict[str, object]:
     lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise SetupError("Another setup or certificate operation is in progress") from error
+        fcntl.flock(lock, fcntl.LOCK_EX)
         renewed: list[str] = []
         skipped: list[str] = []
         status = certificates_status()

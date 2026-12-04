@@ -67,12 +67,11 @@ def public_hostname(value: object) -> str:
 
 def configuration(address: str, hostname: str, password: str, cookie_password: str) -> str:
     address = str(ipaddress.IPv4Address(address))
-    hostname = public_hostname(hostname)
+    public_hostname(hostname)
     if not re.fullmatch(r"[0-9a-f]{64}", password) or not re.fullmatch(r"[0-9a-f]{64}", cookie_password):
         raise ValueError("Invalid generated Dashboards secret")
     return json.dumps({
         "server.host": "0.0.0.0", "server.port": 5601,
-        "server.publicBaseUrl": f"https://{hostname}:5601",
         "server.ssl.enabled": True, "server.ssl.supportedProtocols": ["TLSv1.2", "TLSv1.3"],
         "server.ssl.certificate": "/run/atls/dashboard.crt", "server.ssl.key": "/run/atls/dashboard.key",
         "opensearch.hosts": ["https://localhost:9200"], "opensearch.username": "kibanaserver",

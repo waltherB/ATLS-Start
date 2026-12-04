@@ -35,6 +35,8 @@ and renewed automatically when fewer than seven days remain. Cockpit can replace
 either certificate with a matching customer certificate/private key; customer
 certificates are never silently replaced and are not auto-renewed. Browsers do
 not trust self-signed certificates by default, and renewal changes fingerprints.
+Scheduled renewal waits for an ongoing setup or certificate operation; systemd
+reports a failure if the renewal service exceeds its 30-minute start timeout.
 Legacy management-only Dashboards installations remain restricted and are not
 opened publicly by an upgrade. No pipeline is enabled automatically on first boot.
 For this experiment, boot startup checks that its installation journal is
@@ -99,6 +101,24 @@ image boots, installs offline, or is supported on a particular hypervisor.
 The verified QCOW2 is
 `output/logging-preview-v6/atls-simple-arm64-logging-preview.qcow2`.
 Its SHA-256 checksum is in the adjacent `.qcow2.sha256` file.
+A newer development image is available at
+`output/logging-preview-v8/atls-simple-arm64-logging-preview.qcow2` with its
+adjacent checksum. It includes the scheduled-certificate lock fix and removes
+the Dashboards setting rejected by the bundled image. Console enrollment,
+authenticated Cockpit login, the 80 GiB root partition and installed fix files
+were checked on disposable overlays. Its certificate controls do not work
+because their element IDs are mismatched; the correction is in the source but
+not this image. Dashboards installation and certificate renewal have not been
+qualified end-to-end in this image.
+The earlier preview 7 test build is available at
+`output/logging-preview-v7/atls-simple-arm64-logging-preview.qcow2`, also with
+an adjacent checksum. It includes the original public Dashboards and certificate
+controls and has passed the enrollment-console and authenticated Cockpit login
+checks. Its public Dashboards installation fails because the generated
+configuration contains an unsupported setting; failed installations require
+inspection, not a blind retry. Certificate replacement still needs end-to-end
+VM testing. It is not a qualified release; test it only in a disposable VM.
+The v6 image above remains the previously verified baseline.
 Use a fresh ARM64 UEFI VM with **4 vCPUs, 16 GiB RAM**, virtio disk/network and a
 PL011 serial console (`ttyAMA0`, 115200 baud). The image includes an 80 GiB OS
 filesystem. Add a **separate, empty 1.1 TB or larger data disk** for the small
@@ -189,7 +209,7 @@ On Apple Silicon macOS with Homebrew QEMU and Expect, reproduce the focused
 console-ordering check without changing the source disk:
 
 ```sh
-expect tests/enrollment-console.exp output/logging-preview-v6/atls-simple-arm64-logging-preview.qcow2
+expect tests/enrollment-console.exp output/logging-preview-v8/atls-simple-arm64-logging-preview.qcow2
 ```
 
 The test uses a disposable overlay, isolated networking, no published ports,
@@ -200,7 +220,7 @@ enrolls a temporary administrator, then verifies password login, the shell HTML,
 required JavaScript/CSS, and the ATLS page over fingerprint-verified TLS:
 
 ```sh
-expect tests/cockpit-login.exp output/logging-preview-v6/atls-simple-arm64-logging-preview.qcow2
+expect tests/cockpit-login.exp output/logging-preview-v8/atls-simple-arm64-logging-preview.qcow2
 ```
 
 It fails on v4 with the authenticated HTTP 404 and passes on v5 and v6. It uses isolated
