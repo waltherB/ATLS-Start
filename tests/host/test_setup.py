@@ -41,6 +41,169 @@ def request(**changes: object) -> dict[str, object]:
 
 
 class SetupTests(unittest.TestCase):
+    def test_archive_preview_accounts_for_filesystem_overhead_and_preserves_headroom(self) -> None:
+        config = setup.configuration(request())
+        pools = setup.budgets(config)
+        minimum_free = setup.volume_bytes(pools["future_archive"]) + pools["headroom"]
+        for free in (minimum_free - 1, minimum_free):
+            with self.subTest(free=free), tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+                root = Path(work)
+                state = root / "storage.json"
+                state.write_text(json.dumps({"disk_identity": host()["disks"][0]}))
+                fstab = root / "fstab"
+                fstab.write_text("# existing mounts\n")
+                stack.enter_context(mock.patch.object(setup, "STATE", state))
+                stack.enter_context(mock.patch.object(setup, "ARCHIVE_STATE", root / "archive-storage.json"))
+                stack.enter_context(mock.patch.object(setup, "FSTAB", fstab))
+                stack.enter_context(mock.patch.object(setup, "DATA", root / "data"))
+                stack.enter_context(mock.patch.object(setup, "storage_status", return_value={
+                    "ready": True, "configuration": config,
+                }))
+                stack.enter_context(mock.patch.object(setup, "inventory", return_value=host()))
+                stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
+                stack.enter_context(mock.patch.object(setup, "named_volumes", return_value=set()))
+                query = stack.enter_context(mock.patch.object(setup, "run_json", side_effect=[
+                    {"report": [{"vg": [{
+                        "vg_name": "atls_data", "vg_uuid": "test-vg-id", "vg_free": f"{free}.00",
+                        "vg_extent_size": str(setup.EXTENT), "pv_count": "1",
+                        "vg_missing_pv_count": "0", "vg_seqno": "4",
+                    }]}]},
+                    {"report": [{"pv": [{"pv_name": "/dev/vdb", "vg_name": "atls_data", "vg_uuid": "test-vg-id"}]}]},
+                    {"report": [{"lv": [{"lv_name": "search", "vg_name": "atls_data"},
+                                        {"lv_name": "buffers", "vg_name": "atls_data"}]}]},
+                ]))
+                plan = setup.archive_storage_plan()
+                self.assertEqual(plan["resource_checks_passed"], free == minimum_free)
+                self.assertFalse(plan["allocation_available"])
+                self.assertEqual(plan["additional_bytes_required"], minimum_free - free)
+                self.assertEqual(plan["archive_volume_bytes"], setup.volume_bytes(pools["future_archive"]))
+                self.assertEqual(plan["headroom_bytes"], pools["headroom"])
+                self.assertEqual([call.args[0][0] for call in query.call_args_list],
+                                 ["/usr/sbin/vgs", "/usr/sbin/pvs", "/usr/sbin/lvs"])
+                self.assertEqual(fstab.read_text(), "# existing mounts\n")
+
+    def test_archive_preview_refuses_unprepared_or_changed_storage(self) -> None:
+        with (mock.patch.object(setup, "storage_status", return_value={"ready": False}),
+              mock.patch.object(setup, "run_json") as query):
+            result = setup.archive_storage_plan()
+            self.assertFalse(result["storage_ready"])
+            self.assertFalse(result["allocation_available"])
+            query.assert_not_called()
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            path = Path(work) / "storage.json"
+            path.write_text(json.dumps({"disk_identity": {**host()["disks"][0], "serial": "different"}}))
+            stack.enter_context(mock.patch.object(setup, "STATE", path))
+            stack.enter_context(mock.patch.object(setup, "storage_status", return_value={
+                "ready": True, "configuration": setup.configuration(request()),
+            }))
+            stack.enter_context(mock.patch.object(setup, "inventory", return_value=host()))
+            query = stack.enter_context(mock.patch.object(setup, "run_json"))
+            with self.assertRaisesRegex(setup.SetupError, "disk identity has changed"):
+                setup.archive_storage_plan()
+            query.assert_not_called()
+
+    def test_archive_preview_rejects_multiple_physical_volumes(self) -> None:
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            path = Path(work) / "storage.json"
+            path.write_text(json.dumps({"disk_identity": host()["disks"][0]}))
+            stack.enter_context(mock.patch.object(setup, "STATE", path))
+            stack.enter_context(mock.patch.object(setup, "storage_status", return_value={
+                "ready": True, "configuration": setup.configuration(request()),
+            }))
+            stack.enter_context(mock.patch.object(setup, "inventory", return_value=host()))
+            stack.enter_context(mock.patch.object(setup, "run_json", return_value={"report": [{"vg": [{
+                "vg_name": "atls_data", "vg_uuid": "test-vg-id", "vg_free": "1",
+                "vg_extent_size": str(setup.EXTENT), "pv_count": "2",
+                "vg_missing_pv_count": "0", "vg_seqno": "4",
+            }]}]}))
+            with self.assertRaisesRegex(setup.SetupError, "unsupported or incomplete layout"):
+                setup.archive_storage_plan()
+
+    def test_archive_preparation_refuses_build_hosts_and_stale_confirmations(self) -> None:
+        with mock.patch.object(setup, "appliance", return_value=False), mock.patch.object(setup, "command") as command:
+            with self.assertRaisesRegex(setup.SetupError, "never a build host"):
+                setup.prepare_archive_storage({})
+            command.assert_not_called()
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            root = Path(work)
+            original_open = os.open
+
+            def open_fixture(path, flags, mode=0o777):
+                return original_open(root / "lock" if path == "/run/atls-setup.lock" else path, flags, mode)
+
+            stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
+            stack.enter_context(mock.patch.object(setup.os, "open", side_effect=open_fixture))
+            stack.enter_context(mock.patch.object(setup, "archive_storage_plan", return_value={
+                "allocation_available": True, "preview_id": "current",
+                "confirmation_phrase": "PREPARE ARCHIVE /dev/vdb current",
+            }))
+            command = stack.enter_context(mock.patch.object(setup, "command"))
+            with self.assertRaisesRegex(setup.SetupError, "stale"):
+                setup.prepare_archive_storage({"preview_id": "old", "confirmation": "wrong"})
+            command.assert_not_called()
+
+    def test_failed_archive_allocation_is_journaled_and_not_retried(self) -> None:
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            root = Path(work)
+            state = root / "archive.json"
+            fstab = root / "fstab"
+            fstab.write_text("# existing mounts\n")
+            disk_file = root / "disk"
+            disk_file.touch()
+            original_open = os.open
+
+            def open_fixture(path, flags, mode=0o777):
+                if path == "/run/atls-setup.lock":
+                    path = root / "lock"
+                elif path == "/dev/vdb":
+                    path = disk_file
+                return original_open(path, flags, mode)
+
+            snapshot = host()["disks"][0]
+            plan = {
+                "allocation_available": True, "preview_id": "current",
+                "confirmation_phrase": "PREPARE ARCHIVE /dev/vdb current",
+                "data_disk": "/dev/vdb", "disk_identity": snapshot,
+            }
+            stack.enter_context(mock.patch.object(setup, "ARCHIVE_STATE", state))
+            stack.enter_context(mock.patch.object(setup, "FSTAB", fstab))
+            stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
+            stack.enter_context(mock.patch.object(setup, "inventory", return_value=host()))
+            stack.enter_context(mock.patch.object(
+                setup, "archive_storage_plan",
+                side_effect=lambda: {**plan, "allocation_available": not state.exists()},
+            ))
+            stack.enter_context(mock.patch.object(setup, "storage_status", return_value={
+                "ready": True, "configuration": setup.configuration(request()),
+            }))
+            stack.enter_context(mock.patch.object(setup, "assert_disk_identity"))
+            stack.enter_context(mock.patch.object(setup.os, "open", side_effect=open_fixture))
+            command = stack.enter_context(mock.patch.object(
+                setup, "command", side_effect=setup.SetupError("Injected LV failure"),
+            ))
+            with self.assertRaisesRegex(setup.SetupError, "Injected LV failure"):
+                setup.prepare_archive_storage({
+                    "preview_id": "current", "confirmation": "PREPARE ARCHIVE /dev/vdb current",
+                })
+            record = json.loads(state.read_text())
+            self.assertEqual(record["phase"], "failed")
+            self.assertEqual(record["step"], "creating-archive-volume")
+            self.assertTrue(setup.archive_storage_status()["recovery_required"])
+            self.assertEqual(fstab.read_text(), "# existing mounts\n")
+            with self.assertRaisesRegex(setup.SetupError, "Blocked"):
+                setup.prepare_archive_storage({
+                    "preview_id": "current", "confirmation": "PREPARE ARCHIVE /dev/vdb current",
+                })
+            command.assert_called_once()
+
+    def test_archive_journal_rejects_untrusted_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(setup, "ARCHIVE_STATE", Path(work) / "journal"):
+            self.assertEqual(setup.archive_storage_status()["phase"], "unprepared")
+            setup.ARCHIVE_STATE.write_text('{"schema_version": 1, "phase": "failed"}')
+            setup.ARCHIVE_STATE.chmod(0o644)
+            with self.assertRaisesRegex(setup.SetupError, "ownership or permissions"):
+                setup.archive_storage_status()
+
     def test_existing_named_volumes_cannot_redirect_container_writes_to_the_os(self) -> None:
         for path in ("/var/lib/atls/data/search/data", "/var/lib/containers/storage/old-data"):
             metadata = [{"Driver": "local", "Options": {"type": "none", "o": "bind", "device": path}}]
@@ -164,6 +327,10 @@ class SetupTests(unittest.TestCase):
         config = setup.configuration(request())
         with mock.patch.object(setup, "run_json", return_value={"signatures": []}):
             minimum = setup.required_disk_bytes(config)
+            pools = setup.budgets(config)
+            self.assertEqual(minimum, sum(
+                setup.volume_bytes(pools[name]) for name in ("search", "buffers", "future_archive")
+            ) + pools["headroom"] + setup.GIB)
             valid = setup.preview(config, host(memory=15 * setup.GIB, size=minimum))
             self.assertTrue(valid["resource_checks_passed"])
             budgets = valid["storage_budget_bytes"]

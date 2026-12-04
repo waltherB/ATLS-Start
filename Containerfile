@@ -5,8 +5,13 @@ LABEL org.opencontainers.image.title="ATLS Simple bootc foundation"
 LABEL org.opencontainers.image.description="Development-only OS foundation; not a logging appliance"
 
 RUN dnf -y --exclude=cockpit-ws install podman cockpit-bridge cockpit-storaged cockpit-system firewalld openssh-server sudo \
-        openssl shadow-utils jq iproute policycoreutils python3 util-linux lvm2 xfsprogs && \
+        openssl shadow-utils jq iproute policycoreutils python3 python3-pip util-linux lvm2 xfsprogs && \
     dnf clean all
+
+COPY requirements-s3.txt /usr/share/atls/requirements-s3.txt
+COPY .cache/s3-wheels/ /usr/share/atls/s3-wheels/
+RUN python3 -m pip install --no-index --require-hashes --find-links=/usr/share/atls/s3-wheels \
+        --target=/usr/libexec/atls-vendor -r /usr/share/atls/requirements-s3.txt
 
 COPY components/cockpit/ /usr/share/cockpit/atls/
 COPY components/quadlet/ /usr/share/containers/systemd/
@@ -17,9 +22,11 @@ COPY .cache/images/cockpit-arm64.oci /usr/share/atls/images/cockpit-arm64.oci
 COPY .cache/images/opensearch-arm64.oci /usr/share/atls/images/opensearch-arm64.oci
 COPY .cache/images/vector-arm64.oci /usr/share/atls/images/vector-arm64.oci
 COPY .cache/images/dashboards-arm64.oci /usr/share/atls/images/dashboards-arm64.oci
+COPY .cache/images/rustfs-arm64.oci /usr/share/atls/images/rustfs-arm64.oci
 RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll && \
     install -m 0755 /usr/share/atls/host/atls_setup.py /usr/libexec/atls-setup && \
     install -m 0644 /usr/share/atls/host/atls_search.py /usr/libexec/atls_search.py && \
+    install -m 0644 /usr/share/atls/host/atls_forensics.py /usr/libexec/atls_forensics.py && \
     install -m 0644 /usr/share/atls/host/atls_dashboards.py /usr/libexec/atls_dashboards.py && \
     install -m 0755 /usr/share/atls/host/atls-load-cockpit /usr/libexec/atls-load-cockpit && \
     install -m 0644 /usr/share/atls/host/atls-enroll.service /usr/lib/systemd/system/ && \

@@ -596,25 +596,20 @@ available. Publish measured sizing limits, not assumed EPS figures.
 Exit: restore/replay known events and verify payloads/counts; expire only eligible
 objects; prove S3 exhaustion cannot fill the OS or search filesystem.
 
-### Phase 3: identity module
-
-- Keycloak/PostgreSQL, OIDC, AD federation, group mappings.
-- Cockpit-driven identity setup; optional host AD join and break-glass tests.
-
-Exit: verify allowed/denied access, role isolation, certificate rotation, AD
-outage behavior, and no accidental host-admin rights for log analysts.
-
-### Phase 4: forensic module
+### Phase 3: forensic module
 
 - Raw fork, locked buckets, manifests, keys, offsite delivery ledger.
 - Cockpit retention confirmation, outage policy, coverage and verification views.
+- Initial deployment target: direct offsite S3, preservation mode, and 30-day
+  COMPLIANCE retention. Validate the destination and calculate capacity before
+  enabling protection; do not alter an existing bucket without confirmation.
 
 Exit: attempt overwrite/version deletion/retention shortening using writer and
 admin roles; test legal hold, multipart retries, tampering detection, deduplication,
 and offsite outage recovery. Demonstrate preservation-mode acceptance stops
 before spool exhaustion. Evidence reporting must expose any induced gap.
 
-### Phase 5: optional AI assistant
+### Phase 4: optional AI assistant
 
 - Cockpit connection/security controls and compatible OpenSearch integration.
 - Dashboards redacted preview-and-approve analysis and alert-rule draft workflow.
@@ -627,6 +622,14 @@ output, index isolation, endpoint restrictions, secret rotation, budgets and
 service failures. Prove an analyst or model cannot directly create/enable a
 monitor; an administrator can review, test and enable one, and that monitor
 continues to work while the API is offline.
+
+### Phase 5: identity module
+
+- Keycloak/PostgreSQL, OIDC, AD federation, group mappings.
+- Cockpit-driven identity setup; optional host AD join and break-glass tests.
+
+Exit: verify allowed/denied access, role isolation, certificate rotation, AD
+outage behavior, and no accidental host-admin rights for log analysts.
 
 ### Phase 6: release qualification
 

@@ -41,12 +41,15 @@ image="localhost/atls-simple-foundation:dev-$arch"
 
 if [[ $kind == container ]]; then
     mkdir -p "$project_dir/.cache/images"
-    for application in cockpit opensearch vector dashboards; do
+    [[ -d "$project_dir/.cache/s3-wheels" ]] || fail \
+        "download the pinned S3 wheels into .cache/s3-wheels as described in README.md"
+    for application in cockpit opensearch vector dashboards rustfs; do
         case "$application" in
             cockpit) application_image="quay.io/cockpit/ws@sha256:74a49f766f55b2aaaf9d23c9b25aaa5763ddbc941ca6087fcecac24cf98cd909" ;;
             opensearch) application_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a" ;;
             vector) application_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25" ;;
             dashboards) application_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd" ;;
+            rustfs) application_image="docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d" ;;
         esac
         podman image exists "$application_image" ||
             fail "pull the pinned $application image first: podman pull $application_image"

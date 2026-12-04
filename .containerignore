@@ -1,5 +1,6 @@
 *
 !Containerfile
+!requirements-s3.txt
 !components/
 components/*
 !components/cockpit/
@@ -20,3 +21,6 @@ components/*
 !.cache/images/opensearch-arm64.oci
 !.cache/images/vector-arm64.oci
 !.cache/images/dashboards-arm64.oci
+!.cache/images/rustfs-arm64.oci
+!.cache/s3-wheels/
+!.cache/s3-wheels/*.whl

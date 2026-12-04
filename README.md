@@ -59,18 +59,26 @@ repository access must be resolved. Do not copy subscription credentials into
 the image or this project.
 
 ```sh
+python3 -m venv .cache/s3-download
+.cache/s3-download/bin/pip download --only-binary=:all: --require-hashes \
+  -r requirements-s3.txt -d .cache/s3-wheels
 podman pull quay.io/cockpit/ws@sha256:74a49f766f55b2aaaf9d23c9b25aaa5763ddbc941ca6087fcecac24cf98cd909
 podman pull docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a
 podman pull docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25
+podman pull docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd
+podman pull docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d
 bash scripts/build-foundation container
 ```
 
 This builds `localhost/atls-simple-foundation:dev-<arch>` in the current user's
-Podman storage and bundles pinned Cockpit, OpenSearch and Vector images offline.
+Podman storage and bundles pinned Cockpit, OpenSearch, Vector, Dashboards and
+RustFS images offline. Bundling RustFS does not install or activate an archive.
 Archives are exported by verified image ID rather than a Docker manifest digest:
 OCI conversion can change that manifest's digest. Runtime Quadlets use the pinned
 ARM64 image IDs and never pull from a registry.
-The intermediate archive is cached in `.cache/images/`.
+The intermediate archive is cached in `.cache/images/`. S3 client wheels are
+downloaded separately before the build and hash-checked again during offline
+installation into the image; credentials are not needed for this download.
 Package versions are resolved from configured RHEL repositories
 at build time; pinning the base image alone does not make the build reproducible.
 Update and requalify the pinned digests and package sources for each release.
@@ -288,8 +296,10 @@ operation, never an automatic consequence of previewing.
 
 Preliminary checks use the architecture's small/medium/large profiles, including
 dedicated usable budgets of 1/6/24 decimal TB and 4/8/16 vCPUs. Raw disks must
-additionally cover filesystem/LVM overhead: the preview returns the exact
-`required_disk_bytes`. Configured RAM
+additionally cover filesystem/LVM overhead, including for the future archive
+filesystem, without consuming the profile's headroom: the preview returns the
+exact `required_disk_bytes`. Previously prepared disks will need a fresh free-space
+check before any archive allocation. Configured RAM
 is 16/32/64 GiB; the usable `MemTotal` check allows 1 GiB for kernel/firmware
 reservations. At least 20 GiB must remain free on OS `/var`. This is a preliminary
 free-space floor, not a replacement for the 80 GiB root filesystem now requested
@@ -302,6 +312,52 @@ is reserved for a future optional module, not enabled archive storage.
 Real search and buffer hard quotas are enforced after confirmed storage
 preparation. Disk-admission monitoring starts only after separate runtime
 activation, as described below.
+
+RustFS is being evaluated for the local operational archive. A disposable ARM64
+test of 1.0.7 verified TLS, invalid-credential rejection, lifecycle configuration,
+object upload/download, restart persistence, and 30-day COMPLIANCE retention
+enforcement on a test bucket. Lifecycle expiry, least-privilege IAM, storage
+exhaustion and production integration remain unqualified. The forensic target is
+direct offsite S3 with preservation mode and 30-day COMPLIANCE retention;
+neither archive nor forensic delivery is implemented or enabled yet.
+Cockpit's local archive storage preview checks the existing disk identity, LVM
+layout and unallocated bytes against the archive filesystem's full allocation
+and reserved headroom. It is read-only: even a passing preview does not allocate
+storage or install RustFS. An already prepared disk may need expansion before
+archive allocation because older setup plans did not reserve filesystem overhead.
+An experimental allocator and recovery journal have been exercised on an isolated
+loop-backed LVM fixture, including quota enforcement, remount, and an injected
+failure. A disposable bootc VM with SELinux enforcing also verified creation,
+restart persistence and rejection of an unmounted archive, using a reduced test
+profile and a test-only bypass of the allocation gate. Cockpit's confirmation and
+recovery flow has been tested with simulated host responses, not through the
+privileged bridge in a rebuilt appliance. Allocation remains disabled pending
+that integration qualification; these tests do not enable an archive service.
+An initial forensic upload verifier checks bucket versioning and retention,
+conditionally creates an object, and reads back its exact version to verify its
+SHA-256 and retention. It is not connected to ingestion or a delivery ledger;
+it does not yet provide an installable forensic service.
+
+Cockpit can verify and save a forensic S3 connection without writing to the
+bucket. It requires HTTPS, credentials with permission to read bucket versioning
+and Object Lock configuration, and an existing bucket whose default is exactly
+30-day COMPLIANCE retention. A custom CA may be supplied. The appliance stores
+the credentials in a root-only file; the status does not return them. Checking
+or saving this connection does not activate ingestion protection, install an
+archive, or verify object delivery. It is available in newly built images only.
+
+To repeat the isolated test on a non-root ARM64 Podman host with OpenSSL and
+`boto3` installed in a Python environment, pull the pinned test image first:
+
+```sh
+podman pull docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d
+python tests/host/rustfs_security.py
+```
+
+The test creates and removes its own container, volume, credentials, and
+certificate; it does not connect to or alter an existing bucket. It uses
+`label=disable` for disposable test bind mounts, not as a production SELinux
+configuration.
 
 `preview` returns `schema_version: 1`, `mode: "preview-only"`, normalized
 configuration, proposed budgets/thresholds, the freshly inspected disk identity,

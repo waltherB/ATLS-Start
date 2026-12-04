@@ -11,6 +11,8 @@
   <script defer src="search.js"></script>
   <script defer src="runtime.js"></script>
   <script defer src="dashboards.js"></script>
+  <script defer src="archive.js"></script>
+  <script defer src="forensics.js"></script>
 </head>
 <body>
   <main>
@@ -167,6 +169,56 @@
         </fieldset>
       </form>
       <p id="certificates-error" role="alert"></p>
+    </section>
+    <section aria-labelledby="archive-heading">
+      <h2 id="archive-heading">Local archive storage</h2>
+      <p>Inspect the prepared data disk's unallocated capacity before a future local S3 archive
+        is installed. The preview is read-only and preserves the profile's headroom.</p>
+      <p><strong>Storage preparation will only be offered after qualification.
+        Local archive installation and ingestion are not available yet.</strong></p>
+      <button id="archive-storage-refresh" type="button">Check archive storage</button>
+      <p id="archive-storage-status" role="status"></p>
+      <button id="archive-preview" type="button">Preview archive storage</button>
+      <p id="archive-status" role="status"></p>
+      <div id="archive-prepare-controls" hidden>
+        <p>Preparing archive storage creates a new logical volume and XFS filesystem on the
+          reviewed data disk. It does not install RustFS, create a bucket, or enable ingestion.
+          If preparation is interrupted, inspect the recovery journal before taking further action.</p>
+        <p>Review the disk and capacity above. Type exactly: <code id="archive-phrase"></code></p>
+        <label for="archive-confirmation">Archive storage confirmation</label>
+        <input id="archive-confirmation" type="text" autocomplete="off" spellcheck="false">
+        <button id="archive-prepare" type="button">Prepare archive storage</button>
+      </div>
+      <p id="archive-error" role="alert"></p>
+    </section>
+    <section aria-labelledby="forensics-heading">
+      <h2 id="forensics-heading">Forensic destination preparation</h2>
+      <p>Verify and save a dedicated HTTPS S3 destination with versioning and a 30-day
+        COMPLIANCE Object Lock default. This check is read-only and does not change the bucket.
+        Credentials are saved in a root-only file on the appliance.</p>
+      <p><strong>This prepares a connection only. Forensic delivery, local archive installation,
+        buffering, and preservation-mode protection are not implemented or enabled.</strong></p>
+      <button id="forensics-refresh" type="button">Check forensic destination</button>
+      <p id="forensics-status" role="status"></p>
+      <form id="forensics-form">
+        <fieldset id="forensics-fields" disabled>
+          <legend>Verify and save forensic destination</legend>
+          <label for="forensics-endpoint">HTTPS S3 endpoint</label>
+          <input id="forensics-endpoint" type="url" autocomplete="off" required>
+          <label for="forensics-region">S3 region</label>
+          <input id="forensics-region" type="text" value="us-east-1" autocomplete="off" required>
+          <label for="forensics-bucket">Existing locked bucket</label>
+          <input id="forensics-bucket" type="text" autocomplete="off" required>
+          <label for="forensics-access-key">Access key ID</label>
+          <input id="forensics-access-key" type="password" autocomplete="off" required>
+          <label for="forensics-secret-key">Secret access key</label>
+          <input id="forensics-secret-key" type="password" autocomplete="new-password" required>
+          <label for="forensics-ca">Custom CA certificate PEM (optional)</label>
+          <textarea id="forensics-ca" rows="5" spellcheck="false"></textarea>
+          <button type="submit">Verify and save connection</button>
+        </fieldset>
+      </form>
+      <p id="forensics-error" role="alert"></p>
     </section>
     <h2>Service status</h2>
     <p>Active means systemd reports the service is active; it does not confirm application health.</p>

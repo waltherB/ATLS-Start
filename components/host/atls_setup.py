@@ -23,9 +23,10 @@ from dataclasses import asdict, dataclass
 from typing import TypedDict
 
 if __package__:
-    from . import atls_dashboards, atls_search
+    from . import atls_dashboards, atls_forensics, atls_search
 else:
     import atls_dashboards
+    import atls_forensics
     import atls_search
 
 
@@ -33,6 +34,7 @@ GIB = 1024**3
 GB = 1000**3
 EXTENT = 4 * 1024**2
 STATE = Path("/var/lib/atls/setup/storage.json")
+ARCHIVE_STATE = Path("/var/lib/atls/setup/archive-storage.json")
 FSTAB = Path("/etc/fstab")
 DATA = Path("/var/lib/atls/data")
 VG = "atls_data"
@@ -44,6 +46,7 @@ DASHBOARDS_STATE = Path("/var/lib/atls/setup/dashboards.json")
 DASHBOARDS_CERT = Path("/var/lib/atls/setup/dashboards.crt")
 DASHBOARDS_KEY = Path("/var/lib/atls/setup/dashboards.key")
 CERTIFICATES_STATE = Path("/var/lib/atls/setup/certificates.json")
+FORENSIC_DESTINATION = Path("/var/lib/atls/setup/forensic-destination.json")
 COCKPIT_CERT = Path("/etc/atls/cockpit/ws-certs.d/50-atls.cert")
 COCKPIT_KEY = Path("/etc/atls/cockpit/ws-certs.d/50-atls.key")
 MANAGEMENT_ZONE = Path("/etc/firewalld/zones/public.xml")
@@ -287,7 +290,7 @@ def retention_bytes(config: Configuration) -> int:
 def required_disk_bytes(config: Configuration) -> int:
     pools = budgets(config)
     return (volume_bytes(pools["search"]) + volume_bytes(pools["buffers"]) +
-            pools["future_archive"] + pools["headroom"] + GIB)
+            volume_bytes(pools["future_archive"]) + pools["headroom"] + GIB)
 
 
 def appliance() -> bool:
@@ -662,6 +665,317 @@ def assert_disk_identity(disk: Disk, fd: int) -> None:
     if (not stat.S_ISBLK(current.st_mode) or current.st_rdev != os.makedev(major, minor) or
             current.st_rdev != opened.st_rdev or generation != disk["diskseq"]):
         raise SetupError("Disk identity changed; no further storage commands will run")
+
+
+def lvm_rows(value: object, section: str) -> list[dict[str, object]]:
+    reports = mapping(value, "LVM report").get("report")
+    if not isinstance(reports, list) or len(reports) != 1:
+        raise SetupError("LVM returned an ambiguous report")
+    rows = mapping(reports[0], "LVM report section").get(section)
+    if not isinstance(rows, list):
+        raise SetupError(f"LVM returned incomplete {section} information")
+    return [mapping(row, "LVM record") for row in rows]
+
+
+def lvm_integer(value: object, label: str) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.0+)?", value.strip()):
+        raise SetupError(f"LVM returned an invalid {label}")
+    return int(value.strip().split(".")[0])
+
+
+def archive_storage_plan() -> dict[str, object]:
+    storage = storage_status()
+    if not storage["ready"]:
+        return {
+            "schema_version": 1, "mode": "preview-only", "storage_ready": False,
+            "allocation_available": False, "blockers": ["Prepare and verify dedicated storage first"],
+        }
+    config = configuration(storage.get("configuration"))
+    record = mapping(json.loads(STATE.read_text()), "Storage journal")
+    saved_disk = mapping(record.get("disk_identity"), "Saved data disk")
+    host = inventory()
+    matches = [disk for disk in host["disks"] if disk["path"] == config["data_disk"]]
+    if len(matches) != 1 or any(matches[0][field] != saved_disk.get(field)
+                                for field in ("path", "size_bytes", "serial", "major_minor")):
+        raise SetupError("Prepared data disk identity has changed; archive allocation requires inspection")
+    disk = config["data_disk"]
+    groups = lvm_rows(run_json([
+        "/usr/sbin/vgs", "--devices", disk, "--units", "b", "--nosuffix", "--reportformat", "json",
+        "-o", "vg_name,vg_uuid,vg_free,vg_extent_size,pv_count,vg_missing_pv_count,vg_seqno", VG,
+    ]), "vg")
+    if len(groups) != 1 or groups[0].get("vg_name") != VG:
+        raise SetupError("Prepared volume group is missing or ambiguous")
+    group = groups[0]
+    group_uuid = group.get("vg_uuid")
+    if (not isinstance(group_uuid, str) or not group_uuid.strip() or
+            lvm_integer(group.get("pv_count"), "physical-volume count") != 1 or
+            lvm_integer(group.get("vg_missing_pv_count"), "missing physical-volume count") != 0 or
+            lvm_integer(group.get("vg_extent_size"), "extent size") != EXTENT):
+        raise SetupError("Prepared volume group has an unsupported or incomplete layout")
+    pvs = lvm_rows(run_json([
+        "/usr/sbin/pvs", "--devices", disk, "--reportformat", "json",
+        "-o", "pv_name,vg_name,vg_uuid", disk,
+    ]), "pv")
+    if (len(pvs) != 1 or pvs[0].get("pv_name") != disk or pvs[0].get("vg_name") != VG or
+            pvs[0].get("vg_uuid") != group_uuid):
+        raise SetupError("Prepared volume group does not exclusively use the expected data disk")
+    lvs = lvm_rows(run_json([
+        "/usr/sbin/lvs", "--devices", disk, "--reportformat", "json",
+        "-o", "lv_name,vg_name", VG,
+    ]), "lv")
+    if (not all(row.get("vg_name") == VG and isinstance(row.get("lv_name"), str) for row in lvs) or
+            not {"search", "buffers"} <= {row["lv_name"] for row in lvs}):
+        raise SetupError("Prepared volume group does not contain the expected logical volumes")
+    free = lvm_integer(group.get("vg_free"), "free space")
+    seqno = lvm_integer(group.get("vg_seqno"), "volume-group revision")
+    pools = budgets(config)
+    volume = volume_bytes(pools["future_archive"])
+    required = volume + pools["headroom"]
+    blockers = []
+    if free < required:
+        blockers.append("Insufficient unallocated space for the archive filesystem and reserved headroom")
+    path = pool_path("archive")
+    fstab = FSTAB.read_text()
+    if (ARCHIVE_STATE.exists() or ARCHIVE_STATE.is_symlink() or
+            path.exists() or path.is_symlink() or str(path) in fstab or
+            any(row["lv_name"] == "archive" for row in lvs) or "atls-archive-data" in named_volumes()):
+        blockers.append("Existing archive storage or a conflicting destination requires inspection")
+    digest = hashlib.sha256(json.dumps({
+        "configuration": config, "disk": matches[0], "boot_id": host["boot_id"],
+        "filesystem_uuids": storage.get("filesystem_uuids"),
+        "vg_uuid": group_uuid, "vg_revision": seqno, "vg_free_bytes": free,
+        "archive_volume_bytes": volume, "headroom_bytes": pools["headroom"],
+    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {
+        "schema_version": 1, "mode": "preview-only", "storage_ready": True,
+        "allocation_available": False, "resource_checks_passed": not blockers,
+        "blockers": blockers, "preview_id": digest,
+        "confirmation_phrase": f"PREPARE ARCHIVE {disk} {digest[:12]}",
+        "data_disk": disk, "disk_serial": matches[0]["serial"], "vg_free_bytes": free,
+        "disk_identity": matches[0],
+        "archive_budget_bytes": pools["future_archive"], "archive_volume_bytes": volume,
+        "headroom_bytes": pools["headroom"], "additional_bytes_required": max(0, required - free),
+        "vg_revision": seqno,
+    }
+
+
+def archive_fstab_block(filesystem_uuid: str) -> str:
+    return (
+        "# BEGIN ATLS ARCHIVE\n"
+        f"UUID={uuid.UUID(filesystem_uuid)} {pool_path('archive')} xfs "
+        "defaults,nodev,nosuid,noexec,prjquota,nofail,x-systemd.device-timeout=10s 0 0\n"
+        "# END ATLS ARCHIVE\n"
+    )
+
+
+def save_archive_storage(record: dict[str, object]) -> None:
+    record["updated_at"] = int(time.time())
+    atomic_write(ARCHIVE_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+
+
+def archive_storage_status() -> dict[str, object]:
+    if not ARCHIVE_STATE.exists() and not ARCHIVE_STATE.is_symlink():
+        return {"ready": False, "phase": "unprepared"}
+    info = ARCHIVE_STATE.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+            stat.S_IMODE(info.st_mode) != 0o600):
+        raise SetupError("Archive storage journal ownership or permissions have drifted")
+    record = mapping(json.loads(ARCHIVE_STATE.read_text()), "Archive storage journal")
+    if type(record.get("schema_version")) is not int or record["schema_version"] != 1:
+        raise SetupError("Unsupported archive storage journal version")
+    if record.get("phase") != "ready":
+        return {"ready": False, "phase": record.get("phase"), "step": record.get("step"),
+                "error": record.get("error"), "recovery_required": True}
+    config = configuration(record.get("configuration"))
+    storage = storage_status()
+    if not storage["ready"] or storage.get("configuration") != config:
+        raise SetupError("Archive plan does not match healthy dedicated storage")
+    value = record.get("filesystem_uuid")
+    if not isinstance(value, str):
+        raise SetupError("Archive storage journal lacks a filesystem UUID")
+    filesystem_uuid = str(uuid.UUID(value))
+    if archive_fstab_block(filesystem_uuid) not in FSTAB.read_text():
+        raise SetupError("Managed archive mount configuration has drifted")
+    filesystems = mapping(run_json([
+        "/usr/bin/findmnt", "--json", "--output", "TARGET,FSTYPE,OPTIONS,UUID",
+        "--target", str(pool_path("archive")),
+    ]), "Archive mount information").get("filesystems")
+    if not isinstance(filesystems, list) or len(filesystems) != 1:
+        raise SetupError("Archive dedicated filesystem is unavailable")
+    mounted = mapping(filesystems[0], "Archive mount")
+    options = mounted.get("options")
+    if (mounted.get("target") != str(pool_path("archive")) or mounted.get("fstype") != "xfs" or
+            mounted.get("uuid") != filesystem_uuid or not isinstance(options, str) or
+            not {"rw", "prjquota", "nodev", "nosuid", "noexec"} <= set(options.split(","))):
+        raise SetupError("Archive filesystem identity or mount protections are missing")
+    quota_valid("archive", budgets(config)["future_archive"], 102)
+    data = (pool_path("archive") / "data").lstat()
+    if (not stat.S_ISDIR(data.st_mode) or data.st_uid != 10001 or data.st_gid != 10001 or
+            stat.S_IMODE(data.st_mode) != 0o750):
+        raise SetupError("Archive data directory ownership or permissions have drifted")
+    if "atls-archive-data" in named_volumes():
+        result = run_json(["/usr/bin/podman", "volume", "inspect", "atls-archive-data"])
+        if not isinstance(result, list) or len(result) != 1:
+            raise SetupError("Archive container volume metadata is ambiguous")
+        volume = mapping(result[0], "Archive container volume")
+        options = mapping(volume.get("Options"), "Archive container volume options")
+        if (volume.get("Driver") != "local" or options.get("device") != str(pool_path("archive") / "data") or
+                options.get("type") != "none" or options.get("o") != "bind"):
+            raise SetupError("Archive container volume does not bind the dedicated archive filesystem")
+    return {"ready": True, "phase": "ready", "filesystem_uuid": filesystem_uuid,
+            "archive_budget_bytes": budgets(config)["future_archive"], "service_enabled": False}
+
+
+def prepare_archive_storage(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Archive preparation is allowed only on an enrolled bootc appliance, never a build host")
+    request = mapping(value, "Archive storage preparation")
+    if set(request) != {"preview_id", "confirmation"}:
+        raise SetupError("Archive storage preparation has missing or unknown fields")
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        plan = archive_storage_plan()
+        if (not plan["allocation_available"] or request["preview_id"] != plan.get("preview_id") or
+                request["confirmation"] != plan.get("confirmation_phrase")):
+            raise SetupError("Blocked, stale, or unconfirmed archive plan; preview and explicitly confirm again")
+        snapshot = mapping(plan.get("disk_identity"), "Archive disk identity")
+        disk = next((item for item in inventory()["disks"] if item["path"] == plan["data_disk"]), None)
+        if disk is None or disk != snapshot:
+            raise SetupError("Data disk identity changed; preview archive storage again")
+        fd = os.open(disk["path"], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert_disk_identity(disk, fd)
+            refreshed = archive_storage_plan()
+            if (not refreshed["allocation_available"] or refreshed.get("preview_id") != request["preview_id"] or
+                    refreshed.get("confirmation_phrase") != request["confirmation"]):
+                raise SetupError("Archive plan changed after disk locking; preview again")
+            directory = ARCHIVE_STATE.parent.lstat()
+            if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or
+                    stat.S_IMODE(directory.st_mode) != 0o700):
+                raise SetupError("Archive storage journal directory is not private")
+            config = configuration(storage_status().get("configuration"))
+            original_fstab = FSTAB.read_text()
+            if FSTAB.is_symlink() or "# BEGIN ATLS ARCHIVE" in original_fstab:
+                raise SetupError("Existing or redirected archive mount configuration requires review")
+            record: dict[str, object] = {
+                "schema_version": 1, "phase": "preparing", "configuration": config,
+                "disk_identity": disk, "preview_id": request["preview_id"],
+                "audit_uid": Path("/proc/self/loginuid").read_text().strip(),
+            }
+            save_archive_storage(record)
+
+            def step(name: str, args: list[str]) -> str:
+                assert_disk_identity(disk, fd)
+                record["step"] = name
+                save_archive_storage(record)
+                return command(args)
+
+            try:
+                device = f"/dev/{VG}/archive"
+                budget = budgets(config)["future_archive"]
+                step("creating-archive-volume", [
+                    "/usr/sbin/lvcreate", "--name", "archive", "--size", f"{volume_bytes(budget)}B",
+                    "--devices", disk["path"], "--wipesignatures", "n", VG, disk["path"],
+                ])
+                step("formatting-archive", ["/usr/sbin/mkfs.xfs", device])
+                filesystem_uuid = str(uuid.UUID(command([
+                    "/usr/sbin/blkid", "-p", "-s", "UUID", "-o", "value", device,
+                ]).strip()))
+                mount = pool_path("archive")
+                mount.mkdir(mode=0o755)
+                step("mounting-archive", [
+                    "/usr/bin/mount", "-t", "xfs", "-o", "nodev,nosuid,noexec,prjquota", device, str(mount),
+                ])
+                data = mount / "data"
+                data.mkdir(mode=0o750)
+                step("assigning-archive-project", [
+                    "/usr/sbin/xfs_quota", "-x", "-c", f"project -s -p {data} 102", str(mount),
+                ])
+                block_size = os.statvfs(mount).f_frsize
+                hard_limit_kib = budget // block_size * block_size // 1024
+                step("limiting-archive", [
+                    "/usr/sbin/xfs_quota", "-x", "-c", f"limit -p bhard={hard_limit_kib}k 102", str(mount),
+                ])
+                quota_valid("archive", budget, 102)
+                space = os.statvfs(mount)
+                if space.f_bavail * space.f_frsize < budget:
+                    raise SetupError("Archive formatted filesystem has insufficient usable capacity")
+                os.chown(data, 10001, 10001)
+                record["filesystem_uuid"] = filesystem_uuid
+                record["step"] = "persisting-archive-mount"
+                save_archive_storage(record)
+                if FSTAB.read_text() != original_fstab:
+                    raise SetupError("fstab changed during archive preparation; refusing to overwrite concurrent edits")
+                atomic_write(FSTAB, original_fstab.rstrip() + "\n\n" + archive_fstab_block(filesystem_uuid),
+                             stat.S_IMODE(FSTAB.stat().st_mode))
+                command(["/usr/sbin/restorecon", str(FSTAB)])
+                command(["/usr/bin/systemctl", "daemon-reload"])
+                record["phase"] = "ready"
+                save_archive_storage(record)
+                return archive_storage_status()
+            except (SetupError, ValueError, OSError) as error:
+                record["phase"] = "failed"
+                record["error"] = str(error)
+                try:
+                    save_archive_storage(record)
+                except OSError as journal_error:
+                    raise SetupError(f"{error}; also failed to persist archive failure journal: {journal_error}") from error
+                raise
+        finally:
+            os.close(fd)
+    finally:
+        os.close(lock)
+
+
+def verify_forensic_directory() -> None:
+    directory = FORENSIC_DESTINATION.parent.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or
+            stat.S_IMODE(directory.st_mode) != 0o700):
+        raise SetupError("Forensic configuration directory is not private")
+
+
+def forensic_status() -> dict[str, object]:
+    if not FORENSIC_DESTINATION.exists() and not FORENSIC_DESTINATION.is_symlink():
+        return {"prepared": False, "delivery_enabled": False}
+    verify_forensic_directory()
+    info = FORENSIC_DESTINATION.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+            stat.S_IMODE(info.st_mode) != 0o600):
+        raise SetupError("Forensic destination file ownership or permissions have drifted")
+    record = mapping(json.loads(FORENSIC_DESTINATION.read_text()), "Forensic destination")
+    if (set(record) != {"schema_version", "destination", "verified_at"} or
+            type(record["schema_version"]) is not int or record["schema_version"] != 1):
+        raise SetupError("Unsupported forensic destination record")
+    config = atls_forensics.destination(record["destination"])
+    verified = record["verified_at"]
+    if type(verified) is not int or verified <= 0:
+        raise SetupError("Forensic destination verification timestamp is invalid")
+    return {
+        "prepared": True, "delivery_enabled": False, "endpoint": config["endpoint"],
+        "bucket": config["bucket"], "region": config["region"], "verified_at": verified,
+        "retention_days": 30, "retention_mode": "COMPLIANCE",
+    }
+
+
+def prepare_forensic(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Forensic configuration is allowed only on an enrolled bootc appliance, never a build host")
+    config = atls_forensics.destination(value)
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        FORENSIC_DESTINATION.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        verify_forensic_directory()
+        forensic_status()
+        atls_forensics.verify_destination(config)
+        atomic_write(FORENSIC_DESTINATION, json.dumps({
+            "schema_version": 1, "destination": config, "verified_at": int(time.time()),
+        }, sort_keys=True) + "\n")
+        return forensic_status()
+    finally:
+        os.close(lock)
 
 
 def search_status() -> dict[str, object]:
@@ -1699,10 +2013,12 @@ def main() -> int:
             response = {**inventory(), "profiles": {key: asdict(value) for key, value in PROFILES.items()}}
         elif sys.argv[1:] in (["preview"], ["prepare-storage"], ["prepare-search"], ["activate-runtime"],
                               ["install-dashboards"], ["replace-certificate"], ["renew-certificate"],
-                              ["register-cockpit-certificate"]):
+                              ["register-cockpit-certificate"], ["prepare-forensic"],
+                              ["prepare-archive-storage"]):
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required for setup operations")
-            limit = 4_200_000 if sys.argv[1] == "replace-certificate" else 16384
+            limit = 4_200_000 if sys.argv[1] == "replace-certificate" else (
+                100_000 if sys.argv[1] == "prepare-forensic" else 16384)
             request = sys.stdin.buffer.read(limit + 1)
             if len(request) > limit:
                 raise SetupError("Configuration exceeds the allowed size")
@@ -1721,8 +2037,26 @@ def main() -> int:
                 response = renew_certificate(value)
             elif sys.argv[1] == "register-cockpit-certificate":
                 response = register_cockpit_certificate(value)
+            elif sys.argv[1] == "prepare-forensic":
+                response = prepare_forensic(value)
+            elif sys.argv[1] == "prepare-archive-storage":
+                response = prepare_archive_storage(value)
             else:
                 response = install_dashboards(value)
+        elif sys.argv[1:] == ["forensic-status"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify forensic configuration")
+            response = forensic_status()
+        elif sys.argv[1:] == ["archive-storage-plan"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to inspect archive storage")
+            response = archive_storage_plan()
+        elif sys.argv[1:] in (["archive-storage-status"], ["check-archive-storage"]):
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify archive storage")
+            response = archive_storage_status()
+            if sys.argv[1] == "check-archive-storage" and not response["ready"]:
+                raise SetupError("Archive storage is not ready; inspect the archive storage journal")
         elif sys.argv[1:] == ["renew-certificates"]:
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required for certificate renewal")
@@ -1754,10 +2088,10 @@ def main() -> int:
             if sys.argv[1] == "check-storage" and not response["ready"]:
                 raise SetupError("Dedicated storage is not ready; inspect the storage journal")
         else:
-            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate")
+            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|prepare-forensic|forensic-status|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage")
         print(json.dumps(response))
         return 0
-    except (SetupError, ValueError, OSError) as error:
+    except (SetupError, atls_forensics.ForensicVerificationError, ValueError, OSError) as error:
         print(f"ATLS setup: {error}", file=sys.stderr)
         return 2
 
