@@ -316,7 +316,7 @@ The existing small login-preview VM will therefore need larger resources.
 
 Retention plus one additional active-index day must fit the search budget using
 the profile's daily raw rate and a preliminary 2x sizing factor. Archive capacity
-is reserved for a future optional module, not enabled archive storage.
+is reserved for separate, optional storage preparation.
 Real search and buffer hard quotas are enforced after confirmed storage
 preparation. Disk-admission monitoring starts only after separate runtime
 activation, as described below.
@@ -324,23 +324,36 @@ activation, as described below.
 RustFS is being evaluated for the local operational archive. A disposable ARM64
 test of 1.0.7 verified TLS, invalid-credential rejection, lifecycle configuration,
 object upload/download, restart persistence, and 30-day COMPLIANCE retention
-enforcement on a test bucket. Lifecycle expiry, least-privilege IAM, storage
-exhaustion and production integration remain unqualified. The forensic target is
-direct offsite S3 with preservation mode and 30-day COMPLIANCE retention;
-neither archive nor forensic delivery is implemented or enabled yet.
+enforcement on a test bucket. A restricted writer was denied reads, deletion
+and writes outside its assigned prefix. A separate disposable Vector test stored
+compressed raw envelopes and recovered one buffered event after an S3 outage and
+Vector crash. A separate disposable OpenSearch test replayed a synthetic raw
+envelope into a new isolated index without attaching a write alias. These are
+component tests, not an end-to-end appliance qualification. Experimental source
+includes an installer, archive browsing and replay, but installation is disabled
+in both Cockpit and the host command until the appliance workflow is qualified.
+Lifecycle expiry, storage exhaustion, reboot and crash recovery, certificate
+rotation, replay access and appliance integration remain unqualified. The
+loopback archive certificate currently expires after 397 days and has no rotation
+procedure. Replay creates a separate index without automatic cleanup; its
+SHA-256 report is not an authenticity guarantee. The forensic target is direct
+offsite S3 with preservation mode and 30-day COMPLIANCE retention; forensic
+delivery is not implemented or enabled.
 Cockpit's local archive storage preview checks the existing disk identity, LVM
 layout and unallocated bytes against the archive filesystem's full allocation
-and reserved headroom. It is read-only: even a passing preview does not allocate
-storage or install RustFS. An already prepared disk may need expansion before
+and reserved headroom. The preview is read-only; a separate confirmation creates
+a dedicated, quota-limited archive filesystem without installing RustFS. An
+already prepared disk may need expansion before
 archive allocation because older setup plans did not reserve filesystem overhead.
 An experimental allocator and recovery journal have been exercised on an isolated
 loop-backed LVM fixture, including quota enforcement, remount, and an injected
 failure. A disposable bootc VM with SELinux enforcing also verified creation,
 restart persistence and rejection of an unmounted archive, using a reduced test
-profile and a test-only bypass of the allocation gate. Cockpit's confirmation and
-recovery flow has been tested with simulated host responses, not through the
-privileged bridge in a rebuilt appliance. Allocation remains disabled pending
-that integration qualification; these tests do not enable an archive service.
+profile. A separate disposable bootc VM exercised the privileged Cockpit preview
+and confirmation, rejected an incorrect confirmation and a repeat preparation,
+and verified the filesystem after a subsequent boot and after an unmount. Both VM
+tests used reduced test profiles; they did not enable an archive service. Preview 9
+still has allocation disabled and requires a rebuilt image for this change.
 An initial forensic upload verifier checks bucket versioning and retention,
 conditionally creates an object, and reads back its exact version to verify its
 SHA-256 and retention. It is not connected to ingestion or a delivery ledger;
@@ -355,17 +368,30 @@ or saving this connection does not activate ingestion protection, install an
 archive, or verify object delivery. It is available in newly built images only.
 
 To repeat the isolated test on a non-root ARM64 Podman host with OpenSSL and
-`boto3` installed in a Python environment, pull the pinned test image first:
+`boto3` installed in a Python environment, pull the pinned test images first:
 
 ```sh
 podman pull docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d
+podman pull docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25
 python tests/host/rustfs_security.py
 ```
 
-The test creates and removes its own container, volume, credentials, and
+The test creates and removes its own containers, volume, credentials, and
 certificate; it does not connect to or alter an existing bucket. It uses
 `label=disable` for disposable test bind mounts, not as a production SELinux
 configuration.
+
+The isolated replay test runs with the existing security integration harness:
+
+```sh
+ATLS_TEST_ARCHIVE_REPLAY=yes bash scripts/test-opensearch-security
+```
+
+It uses a disposable in-memory OpenSearch data volume. The replay primitive
+validates gzip and envelope structure and calculates a batch hash; that hash
+does not authenticate the stored object. Incomplete replay leaves its separate
+index for inspection. Replay indexes do not currently have an automatic cleanup
+policy or a Cockpit workflow.
 
 `preview` returns `schema_version: 1`, `mode: "preview-only"`, normalized
 configuration, proposed budgets/thresholds, the freshly inspected disk identity,
@@ -402,8 +428,9 @@ separate XFS logical volumes mounted at:
 Each directory has an inherited XFS project hard quota. Limits round **down** to
 filesystem block boundaries, never above the selected decimal-byte budget.
 Filesystem allocations include additional formatting space; archive capacity
-and data headroom remain unallocated in the volume group. Archive storage is
-not activated.
+and data headroom initially remain unallocated in the volume group. A separate
+confirmed operation can allocate the archive filesystem; it does not install
+or activate an archive service.
 
 UUID-based mounts persist in an appended managed `fstab` block, with
 `prjquota,nodev,nosuid,noexec`. `nofail` preserves host management when the disk is

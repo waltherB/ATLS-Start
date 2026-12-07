@@ -9,6 +9,7 @@ dashboards_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f2
 prepared_search="${ATLS_TEST_SEARCH_ENROLLMENT:-no}"
 test_dashboards="${ATLS_TEST_DASHBOARDS:-no}"
 test_lifecycle="${ATLS_TEST_ISM_LIFECYCLE:-yes}"
+test_archive_replay="${ATLS_TEST_ARCHIVE_REPLAY:-no}"
 [[ $prepared_search == yes || $prepared_search == no ]] || {
     echo "ATLS_TEST_SEARCH_ENROLLMENT must be yes or no" >&2
     exit 1
@@ -19,6 +20,10 @@ test_lifecycle="${ATLS_TEST_ISM_LIFECYCLE:-yes}"
 }
 [[ $test_lifecycle == yes || $test_lifecycle == no ]] || {
     echo "ATLS_TEST_ISM_LIFECYCLE must be yes or no" >&2
+    exit 1
+}
+[[ $test_archive_replay == yes || $test_archive_replay == no ]] || {
+    echo "ATLS_TEST_ARCHIVE_REPLAY must be yes or no" >&2
     exit 1
 }
 [[ $test_dashboards != yes || $prepared_search == yes ]] || {
@@ -33,6 +38,11 @@ if [[ $prepared_search == yes ]]; then
         echo "Build the current foundation container before testing search enrollment" >&2
         exit 1
     }
+fi
+replay_image="registry.redhat.io/rhel10/rhel-bootc@sha256:fb2022bcbbaab5b3568ec64f43e7340f849676dc284c00c722a21e3e420bfe34"
+if [[ $test_archive_replay == yes ]] && ! podman image exists "$replay_image"; then
+    printf 'Pull the pinned replay test image first: podman pull %s\n' "$replay_image" >&2
+    exit 1
 fi
 [[ $(id -u) != 0 ]] || { echo "Run the security tests with rootless Podman" >&2; exit 1; }
 [[ $(podman info --format '{{.Host.Arch}}') == arm64 ]] || {
@@ -133,8 +143,13 @@ for name in ca vector; do
 done
 podman secret create "$prefix-vector-key" "$work/vector.key" >/dev/null
 secrets+=("$prefix-vector-key")
-search_volume=$(podman volume create)
-volumes+=("$search_volume")
+if [[ $test_archive_replay == yes ]]; then
+    search_mount=(--tmpfs /usr/share/opensearch/data:rw,size=768m,mode=0777)
+else
+    search_volume=$(podman volume create)
+    volumes+=("$search_volume")
+    search_mount=(--volume "$search_volume:/usr/share/opensearch/data")
+fi
 vector_volume=$(podman volume create --uid 65532 --gid 65532)
 volumes+=("$vector_volume")
 search_config="$project_dir/components/opensearch/opensearch.yml"
@@ -160,7 +175,7 @@ container=$(podman run -d --pull=never --network none --memory 1536m \
     --env 'OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m' \
     --volume "$search_config:/usr/share/opensearch/config/opensearch.yml:ro" \
     --volume "$work/node:/usr/share/opensearch/config/tls:ro" \
-    --volume "$search_volume:/usr/share/opensearch/data" \
+    "${search_mount[@]}" \
     "$search_image")
 ready=false
 for attempt in {1..90}; do
@@ -199,6 +214,15 @@ run_node() {
         "$node_image" node --test /tests/security.test.cjs
 }
 run_node setup
+if [[ $test_archive_replay == yes ]]; then
+    run_helper --memory 256m --env ATLS_DISPOSABLE_ARCHIVE_REPLAY_TEST=yes \
+        --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/project \
+        --volume "$work/admin:/test-search/tls:ro" \
+        --volume "$project_dir/components:/project/components:ro" \
+        --volume "$project_dir/components:/component:ro" \
+        --volume "$project_dir/tests/host/archive_replay.py:/test.py:ro" \
+        --entrypoint /usr/bin/python3 "$replay_image" /test.py
+fi
 
 run_vector() {
     helper=$(podman create -i --pull=never --network "container:$container" \

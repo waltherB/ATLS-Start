@@ -23,8 +23,9 @@ from dataclasses import asdict, dataclass
 from typing import TypedDict
 
 if __package__:
-    from . import atls_dashboards, atls_forensics, atls_search
+    from . import atls_archive, atls_dashboards, atls_forensics, atls_search
 else:
+    import atls_archive
     import atls_dashboards
     import atls_forensics
     import atls_search
@@ -35,6 +36,9 @@ GB = 1000**3
 EXTENT = 4 * 1024**2
 STATE = Path("/var/lib/atls/setup/storage.json")
 ARCHIVE_STATE = Path("/var/lib/atls/setup/archive-storage.json")
+ARCHIVE_SERVICE_STATE = Path("/var/lib/atls/setup/archive-service.json")
+ARCHIVE_PRIVATE = Path("/var/lib/atls/setup/archive")
+ARCHIVE_VECTOR_OVERRIDE = Path("/etc/containers/systemd/atls-vector.container.d/50-atls-archive.conf")
 FSTAB = Path("/etc/fstab")
 DATA = Path("/var/lib/atls/data")
 VG = "atls_data"
@@ -62,6 +66,15 @@ SECRETS = {
     "atls-vector-key": "vector.key",
 }
 DASHBOARDS_IMAGE = "b6c08f4209d0c86f1165e6965c51e8f2193a9c88592f677f74ffecb1681da532"
+ARCHIVE_IMAGE = "76e467ade73b068c8ff814d870c37e6e4d704c95f9b40e7edca4d0ef06d458c1"
+ARCHIVE_BUCKET = "atls-operational"
+ARCHIVE_ENDPOINT = "https://127.0.0.1:9000"
+ARCHIVE_INSTALLATION_QUALIFIED = False
+ARCHIVE_SECRETS = {
+    "atls-archive-root-access": "access-key", "atls-archive-root-secret": "secret-key",
+    "atls-archive-cert": "certificate.pem", "atls-archive-key": "private-key.pem",
+    "atls-archive-writer": "writer-credentials",
+}
 DASHBOARDS_SECRETS = ("atls-dashboards-config", "atls-dashboards-cert", "atls-dashboards-key")
 CERTIFICATE_VALID_DAYS = 30
 CERTIFICATE_RENEW_BEFORE = 7 * 24 * 60 * 60
@@ -748,7 +761,7 @@ def archive_storage_plan() -> dict[str, object]:
     }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {
         "schema_version": 1, "mode": "preview-only", "storage_ready": True,
-        "allocation_available": False, "resource_checks_passed": not blockers,
+        "allocation_available": not blockers and appliance(), "resource_checks_passed": not blockers,
         "blockers": blockers, "preview_id": digest,
         "confirmation_phrase": f"PREPARE ARCHIVE {disk} {digest[:12]}",
         "data_disk": disk, "disk_serial": matches[0]["serial"], "vg_free_bytes": free,
@@ -771,6 +784,24 @@ def archive_fstab_block(filesystem_uuid: str) -> str:
 def save_archive_storage(record: dict[str, object]) -> None:
     record["updated_at"] = int(time.time())
     atomic_write(ARCHIVE_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+
+
+def archive_service_record() -> dict[str, object] | None:
+    if not ARCHIVE_SERVICE_STATE.exists() and not ARCHIVE_SERVICE_STATE.is_symlink():
+        return None
+    info = ARCHIVE_SERVICE_STATE.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+            stat.S_IMODE(info.st_mode) != 0o600):
+        raise SetupError("Archive service journal ownership or permissions have drifted")
+    record = mapping(json.loads(ARCHIVE_SERVICE_STATE.read_text()), "Archive service journal")
+    if type(record.get("schema_version")) is not int or record["schema_version"] != 1:
+        raise SetupError("Unsupported archive service journal version")
+    return record
+
+
+def save_archive_service(record: dict[str, object]) -> None:
+    record["updated_at"] = int(time.time())
+    atomic_write(ARCHIVE_SERVICE_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
 
 
 def archive_storage_status() -> dict[str, object]:
@@ -822,8 +853,10 @@ def archive_storage_status() -> dict[str, object]:
         if (volume.get("Driver") != "local" or options.get("device") != str(pool_path("archive") / "data") or
                 options.get("type") != "none" or options.get("o") != "bind"):
             raise SetupError("Archive container volume does not bind the dedicated archive filesystem")
+    service = archive_service_record()
     return {"ready": True, "phase": "ready", "filesystem_uuid": filesystem_uuid,
-            "archive_budget_bytes": budgets(config)["future_archive"], "service_enabled": False}
+            "archive_budget_bytes": budgets(config)["future_archive"],
+            "service_enabled": service is not None and service.get("phase") == "ready"}
 
 
 def prepare_archive_storage(value: object) -> dict[str, object]:
@@ -925,6 +958,314 @@ def prepare_archive_storage(value: object) -> dict[str, object]:
                 raise
         finally:
             os.close(fd)
+    finally:
+        os.close(lock)
+
+
+def archive_credentials() -> tuple[str, str, str]:
+    directory = ARCHIVE_PRIVATE.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or
+            stat.S_IMODE(directory.st_mode) != 0o700):
+        raise SetupError("Archive credential directory ownership or permissions have drifted")
+    values = []
+    for name in ("access-key", "secret-key", "certificate.pem"):
+        path = ARCHIVE_PRIVATE / name
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                stat.S_IMODE(info.st_mode) != 0o600):
+            raise SetupError(f"Archive credential file has drifted: {name}")
+        values.append(path.read_text().strip())
+    if not values[0] or not values[1] or not values[2]:
+        raise SetupError("Archive credentials or certificate are empty")
+    return values[0], values[1], str(ARCHIVE_PRIVATE / "certificate.pem")
+
+
+def archive_status() -> dict[str, object]:
+    record = archive_service_record()
+    if record is None:
+        if ARCHIVE_PRIVATE.exists() or ARCHIVE_PRIVATE.is_symlink() or ARCHIVE_VECTOR_OVERRIDE.exists():
+            return {"enabled": False, "phase": "orphaned", "recovery_required": True}
+        if not appliance():
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False}
+        if not ARCHIVE_INSTALLATION_QUALIFIED:
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False,
+                    "qualification_required": True}
+        storage = archive_storage_status()
+        if not storage.get("ready"):
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False}
+        runtime = runtime_status()
+        config = runtime.get("configuration")
+        available = (runtime.get("enabled") is True and runtime.get("phase") == "ready" and
+                     isinstance(config, dict) and bool(listener_protocols(configuration(config))) and
+                     mapping(runtime.get("services"), "Runtime services").get("vector") == "active")
+        return {"enabled": False, "phase": "unconfigured", "installation_available": available}
+    if record.get("phase") != "ready":
+        return {"enabled": False, "phase": record.get("phase"), "step": record.get("step"),
+                "error": record.get("error"), "recovery_required": True}
+    config = runtime_configuration(runtime_record())
+    retention = record.get("retention_days")
+    identity = record.get("appliance_id")
+    if (type(retention) is not int or not 1 <= retention <= 30 or not isinstance(identity, str) or
+            not re.fullmatch(r"[0-9a-f]{32}", identity)):
+        raise SetupError("Archive service journal is incomplete")
+    access, secret, certificate = archive_credentials()
+    command(["/usr/bin/openssl", "x509", "-in", certificate, "-checkend", "0", "-noout"])
+    service = command(["/usr/bin/systemctl", "show", "atls-archive.service",
+                       "--property=ActiveState", "--value"]).strip()
+    if service == "active":
+        client = atls_archive.local_client(ARCHIVE_ENDPOINT, certificate, access, secret)
+        with atls_archive.s3_errors():
+            client.head_bucket(Bucket=ARCHIVE_BUCKET)
+            lifecycle = client.get_bucket_lifecycle_configuration(Bucket=ARCHIVE_BUCKET).get("Rules")
+        if (not isinstance(lifecycle, list) or len(lifecycle) != 1 or not isinstance(lifecycle[0], dict) or
+                lifecycle[0].get("Status") != "Enabled" or
+                lifecycle[0].get("Expiration") != {"Days": retention} or
+                lifecycle[0].get("AbortIncompleteMultipartUpload") != {"DaysAfterInitiation": 1}):
+            raise SetupError("Archive bucket lifecycle has drifted")
+    return {"enabled": True, "phase": "ready", "service": service,
+            "retention_days": retention, "appliance_id": identity,
+            "usage_percent": usage_percent(config)["archive"]}
+
+
+def install_archive(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Archive installation is allowed only on an enrolled bootc appliance")
+    request = mapping(value, "Archive installation")
+    if set(request) != {"confirmation", "retention_days"} or request["confirmation"] != "INSTALL ARCHIVE":
+        raise SetupError("Explicit INSTALL ARCHIVE confirmation is required")
+    retention = request["retention_days"]
+    if type(retention) is not int or not 1 <= retention <= 30:
+        raise SetupError("Archive retention must be between 1 and 30 days")
+    if not ARCHIVE_INSTALLATION_QUALIFIED:
+        raise SetupError("Local archive installation is unavailable until appliance qualification is complete")
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if archive_service_record() is not None or ARCHIVE_PRIVATE.exists() or ARCHIVE_VECTOR_OVERRIDE.exists():
+            raise SetupError("Archive installation already exists; inspect before recovery")
+        if not archive_status().get("installation_available"):
+            raise SetupError("Prepare archive storage and activate logging before installing the archive")
+        runtime = runtime_record()
+        config = runtime_configuration(runtime)
+        if PROFILES[config["profile"]].raw_gb_day * retention * GB > budgets(config)["future_archive"]:
+            raise SetupError("Archive retention exceeds the profile's raw capacity budget")
+        existing = set(command(["/usr/bin/podman", "secret", "ls", "--format", "{{.Name}}"]).splitlines())
+        if existing & ARCHIVE_SECRETS.keys():
+            raise SetupError("Archive secrets already exist; inspect before recovery")
+        if (ETC / "archive").exists() or (ETC / "vector/archive-sink.yaml").exists():
+            raise SetupError("Archive configuration already exists; inspect before recovery")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 9000))
+        record: dict[str, object] = {
+            "schema_version": 1, "phase": "installing", "step": "stopping-ingest",
+            "appliance_id": uuid.uuid4().hex, "retention_days": retention,
+            "audit_uid": Path("/proc/self/loginuid").read_text().strip(), "created_at": int(time.time()),
+        }
+        save_archive_service(record)
+        try:
+            ingress(config, False)
+            command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+            record["step"] = "creating-credentials"
+            save_archive_service(record)
+            ARCHIVE_PRIVATE.mkdir(mode=0o700)
+            key = ARCHIVE_PRIVATE / "private-key.pem"
+            certificate = ARCHIVE_PRIVATE / "certificate.pem"
+            command([
+                "/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-sha256",
+                "-days", "397", "-subj", "/CN=ATLS-Local-Archive",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", str(key), "-out", str(certificate),
+            ])
+            os.chmod(key, 0o600)
+            os.chmod(certificate, 0o600)
+            validate_certificate_files(certificate, key, address="127.0.0.1")
+            access, secret = "atls" + secrets.token_hex(12), secrets.token_hex(32)
+            writer_access, writer_secret = "writer" + secrets.token_hex(12), secrets.token_hex(32)
+            atomic_write(ARCHIVE_PRIVATE / "access-key", access)
+            atomic_write(ARCHIVE_PRIVATE / "secret-key", secret)
+            atomic_write(ARCHIVE_PRIVATE / "writer-credentials",
+                         f"[default]\naws_access_key_id={writer_access}\naws_secret_access_key={writer_secret}\n")
+            record["step"] = "starting-local-s3"
+            save_archive_service(record)
+            command(["/usr/bin/podman", "load", "--input", "/usr/share/atls/images/rustfs-arm64.oci"], timeout=180)
+            command(["/usr/bin/podman", "image", "inspect", ARCHIVE_IMAGE], timeout=15)
+            for name, filename in ARCHIVE_SECRETS.items():
+                command(["/usr/bin/podman", "secret", "create", name, str(ARCHIVE_PRIVATE / filename)])
+            (ETC / "archive").mkdir(mode=0o755)
+            atomic_write(ETC / "archive/server-ready", "")
+            command(["/usr/bin/systemctl", "daemon-reload"])
+            command(["/usr/bin/systemctl", "start", "atls-archive.service"], timeout=180)
+            client = atls_archive.local_client(ARCHIVE_ENDPOINT, str(certificate), access, secret)
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    with atls_archive.s3_errors():
+                        client.list_buckets()
+                    break
+                except atls_archive.ArchiveError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(1)
+            record["step"] = "provisioning-bucket"
+            save_archive_service(record)
+            with atls_archive.s3_errors():
+                atls_archive.create_bucket(client, ARCHIVE_BUCKET, retention)
+                atls_archive.create_writer(ARCHIVE_ENDPOINT, str(certificate), access, secret,
+                                           ARCHIVE_BUCKET, writer_access, writer_secret)
+                writer = atls_archive.local_client(ARCHIVE_ENDPOINT, str(certificate), writer_access, writer_secret)
+                probe_key = f"ingest/probe/{uuid.uuid4().hex}"
+                writer.put_object(Bucket=ARCHIVE_BUCKET, Key=probe_key, Body=b"atls archive probe")
+                body = client.get_object(Bucket=ARCHIVE_BUCKET, Key=probe_key)["Body"]
+                try:
+                    if body.read() != b"atls archive probe":
+                        raise SetupError("Archive writer verification returned different data")
+                finally:
+                    body.close()
+                client.delete_object(Bucket=ARCHIVE_BUCKET, Key=probe_key)
+            record["step"] = "configuring-ingest"
+            save_archive_service(record)
+            sink = (VECTOR_ASSETS / "archive-sink.yaml").read_text().replace(
+                "__APPLIANCE_ID__", str(record["appliance_id"])).replace(
+                "max_size: 536870912", f'max_size: {budgets(config)["buffers"] // 10}')
+            override = (
+                "[Unit]\nWants=atls-archive.service\nAfter=atls-archive.service\n"
+                "[Container]\n"
+                "Environment=AWS_SHARED_CREDENTIALS_FILE=/run/atls/archive/credentials\n"
+                "Environment=AWS_EC2_METADATA_DISABLED=true\n"
+                "Secret=atls-archive-writer,type=mount,target=/run/atls/archive/credentials,uid=65532,gid=65532,mode=0400\n"
+                "Secret=atls-archive-cert,type=mount,target=/run/atls/archive/ca.crt,uid=65532,gid=65532,mode=0400\n"
+            )
+            ARCHIVE_VECTOR_OVERRIDE.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+            atomic_write(ARCHIVE_VECTOR_OVERRIDE, override, 0o644)
+            atomic_write(ETC / "vector/archive-sink.yaml", sink, 0o644)
+            record["override_sha256"] = hashlib.sha256(override.encode()).hexdigest()
+            manifest = mapping(runtime.get("files"), "Runtime manifest")
+            manifest["vector/archive-sink.yaml"] = hashlib.sha256(sink.encode()).hexdigest()
+            runtime["files"] = manifest
+            save_runtime(runtime)
+            record.update(phase="ready", step="ready")
+            save_archive_service(record)
+            command(["/usr/bin/systemctl", "daemon-reload"])
+            command(["/usr/bin/systemctl", "start", "atls-vector.service"])
+            wait_vector(config)
+            ingress(config, True)
+            return archive_status()
+        except (SetupError, atls_archive.ArchiveError, ValueError, OSError) as error:
+            record.update(phase="failed", error=str(error))
+            cleanup_errors = []
+            for operation in (lambda: command(["/usr/bin/systemctl", "stop", "atls-vector.service"]),
+                              lambda: ingress(config, False)):
+                try:
+                    operation()
+                except (SetupError, OSError) as cleanup_error:
+                    cleanup_errors.append(str(cleanup_error))
+            record["cleanup_errors"] = cleanup_errors
+            save_archive_service(record)
+            raise SetupError(f"{error}" + (f"; cleanup failed: {cleanup_errors}" if cleanup_errors else "")) from error
+    finally:
+        os.close(lock)
+
+
+def archive_client():
+    access, secret, certificate = archive_credentials()
+    return atls_archive.local_client(ARCHIVE_ENDPOINT, certificate, access, secret)
+
+
+def archive_batch_list(value: object) -> dict[str, object]:
+    request = mapping(value, "Archive batch listing")
+    if set(request) != {"cursor"} or not isinstance(request["cursor"], str) or len(request["cursor"]) > 4096:
+        raise SetupError("Invalid archive listing cursor")
+    status = archive_status()
+    if not status.get("enabled") or status.get("service") != "active":
+        raise SetupError("The local archive service is unavailable")
+    prefix = f'ingest/appliance={status["appliance_id"]}/date='
+    arguments: dict[str, object] = {"Bucket": ARCHIVE_BUCKET, "Prefix": prefix, "MaxKeys": 100}
+    if request["cursor"]:
+        arguments["ContinuationToken"] = request["cursor"]
+    with atls_archive.s3_errors():
+        response = archive_client().list_objects_v2(**arguments)
+    entries = response.get("Contents", [])
+    if not isinstance(entries, list):
+        raise SetupError("Archive returned an invalid object listing")
+    batches = []
+    for entry in entries:
+        row = mapping(entry, "Archive object")
+        key, etag, size, modified = row.get("Key"), row.get("ETag"), row.get("Size"), row.get("LastModified")
+        if (not isinstance(key, str) or not key.startswith(prefix) or len(key) > 1024 or
+                not isinstance(etag, str) or not re.fullmatch(r'"[0-9a-fA-F-]{1,128}"', etag) or
+                type(size) is not int or size < 0 or not isinstance(modified, datetime) or
+                modified.tzinfo is None or modified.utcoffset() is None):
+            raise SetupError("Archive returned invalid object metadata")
+        batches.append({"key": key, "etag": etag, "size": size, "modified": modified.isoformat()})
+    cursor = response.get("NextContinuationToken", "")
+    if not isinstance(cursor, str) or len(cursor) > 4096 or \
+            (response.get("IsTruncated") is True and not cursor):
+        raise SetupError("Archive returned an invalid continuation cursor")
+    return {"batches": batches, "next_cursor": cursor}
+
+
+def replay_archive(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Archive replay is allowed only on an enrolled bootc appliance")
+    request = mapping(value, "Archive replay")
+    if (set(request) != {"key", "etag", "confirmation"} or request["confirmation"] != "REPLAY ARCHIVE" or
+            not isinstance(request["key"], str) or len(request["key"]) > 1024 or
+            not isinstance(request["etag"], str) or not re.fullmatch(r'"[0-9a-fA-F-]{1,128}"', request["etag"])):
+        raise SetupError("Choose an archive batch and type REPLAY ARCHIVE exactly")
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        status = archive_status()
+        if not status.get("enabled") or status.get("service") != "active":
+            raise SetupError("The local archive service is unavailable")
+        prefix = f'ingest/appliance={status["appliance_id"]}/date='
+        if not request["key"].startswith(prefix) or any(ord(char) < 32 for char in request["key"]):
+            raise SetupError("The selected object is not an archive batch from this appliance")
+        runtime = runtime_record()
+        config = runtime_configuration(runtime)
+        if runtime.get("phase") != "ready" or max(usage_percent(config).values()) >= 85:
+            raise SetupError("Replay is blocked while runtime is paused or storage usage is at least 85%")
+        with atls_archive.s3_errors():
+            response = archive_client().get_object(
+                Bucket=ARCHIVE_BUCKET, Key=request["key"], IfMatch=request["etag"])
+            size = response.get("ContentLength")
+            if type(size) is not int or size < 0 or size > atls_archive.MAX_BATCH_COMPRESSED:
+                raise SetupError("Archive batch exceeds the replay size limit")
+            body = response["Body"]
+            try:
+                compressed = body.read(atls_archive.MAX_BATCH_COMPRESSED + 1)
+            finally:
+                body.close()
+        if not isinstance(compressed, bytes) or len(compressed) != size:
+            raise SetupError("Archive batch was truncated or exceeded the replay size limit")
+        atls_archive.decode_batch(compressed)
+        directory = ARCHIVE_PRIVATE / "replays"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise SetupError("Archive replay journal directory is not private")
+        identity = uuid.uuid4().hex
+        index = f"atls-replay-{identity}"
+        journal = directory / f"{identity}.json"
+        record: dict[str, object] = {
+            "schema_version": 1, "phase": "replaying", "index": index,
+            "key": request["key"], "etag": request["etag"],
+            "audit_uid": Path("/proc/self/loginuid").read_text().strip(), "created_at": int(time.time()),
+        }
+        atomic_write(journal, json.dumps(record, sort_keys=True, indent=2) + "\n")
+        try:
+            template = mapping(json.loads((SEARCH_ASSETS / "log-template.json").read_text()), "Search template")
+            result = atls_archive.replay_batch(
+                compressed, index, template,
+                lambda method, resource, payload: atls_search.api(SEARCH, method, resource, payload),
+            )
+            record.update(phase="ready", **result)
+            atomic_write(journal, json.dumps(record, sort_keys=True, indent=2) + "\n")
+            return result
+        except (atls_archive.ArchiveError, urllib.error.URLError, OSError, ValueError) as error:
+            record.update(phase="failed", error=str(error))
+            atomic_write(journal, json.dumps(record, sort_keys=True, indent=2) + "\n")
+            raise
     finally:
         os.close(lock)
 
@@ -1128,6 +1469,17 @@ def runtime_configuration(record: dict[str, object]) -> Configuration:
     if listener_protocols(config):
         expected.update(("vector/envelope.yaml", "vector/search-sink.yaml"))
         expected.update(f"vector/syslog-{protocol}.yaml" for protocol in listener_protocols(config))
+    archive = archive_service_record()
+    if archive is not None:
+        if archive.get("phase") != "ready" or not listener_protocols(config):
+            raise SetupError("Archive installation is incomplete; recovery inspection is required")
+        if not archive_storage_status().get("ready"):
+            raise SetupError("Dedicated archive storage is unavailable")
+        expected.add("vector/archive-sink.yaml")
+        info = ARCHIVE_VECTOR_OVERRIDE.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644 or
+                hashlib.sha256(ARCHIVE_VECTOR_OVERRIDE.read_bytes()).hexdigest() != archive.get("override_sha256")):
+            raise SetupError("Archive Vector service configuration has drifted")
     manifest = mapping(record.get("files"), "Runtime manifest")
     if set(manifest) != expected:
         raise SetupError("Runtime configuration manifest is incomplete or unsupported")
@@ -1142,12 +1494,17 @@ def runtime_configuration(record: dict[str, object]) -> Configuration:
 
 def usage_percent(config: Configuration) -> dict[str, float]:
     result: dict[str, float] = {}
-    for pool, project in (("search", 100), ("buffers", 101)):
+    pools = [("search", 100), ("buffers", 101)]
+    archive = archive_service_record()
+    if archive is not None and archive.get("phase") == "ready":
+        pools.append(("archive", 102))
+    for pool, project in pools:
         report = command(["/usr/sbin/xfs_quota", "-x", "-c", "report -p -b -n -N", str(pool_path(pool))])
         rows = [line.split() for line in report.splitlines() if line.split() and line.split()[0] == f"#{project}"]
         if len(rows) != 1 or len(rows[0]) < 4:
             raise SetupError(f"{pool}: cannot read project quota usage")
-        result[pool] = int(rows[0][1]) * 1024 / budgets(config)[pool] * 100
+        budget = budgets(config)["future_archive" if pool == "archive" else pool]
+        result[pool] = int(rows[0][1]) * 1024 / budget * 100
     space = os.statvfs("/var")
     result["os"] = (1 - space.f_bavail / space.f_blocks) * 100
     return result
@@ -2014,7 +2371,8 @@ def main() -> int:
         elif sys.argv[1:] in (["preview"], ["prepare-storage"], ["prepare-search"], ["activate-runtime"],
                               ["install-dashboards"], ["replace-certificate"], ["renew-certificate"],
                               ["register-cockpit-certificate"], ["prepare-forensic"],
-                              ["prepare-archive-storage"]):
+                              ["prepare-archive-storage"], ["install-archive"],
+                              ["archive-batches"], ["replay-archive"]):
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required for setup operations")
             limit = 4_200_000 if sys.argv[1] == "replace-certificate" else (
@@ -2041,8 +2399,18 @@ def main() -> int:
                 response = prepare_forensic(value)
             elif sys.argv[1] == "prepare-archive-storage":
                 response = prepare_archive_storage(value)
+            elif sys.argv[1] == "install-archive":
+                response = install_archive(value)
+            elif sys.argv[1] == "archive-batches":
+                response = archive_batch_list(value)
+            elif sys.argv[1] == "replay-archive":
+                response = replay_archive(value)
             else:
                 response = install_dashboards(value)
+        elif sys.argv[1:] == ["archive-status"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify the local archive")
+            response = archive_status()
         elif sys.argv[1:] == ["forensic-status"]:
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required to verify forensic configuration")
@@ -2088,10 +2456,10 @@ def main() -> int:
             if sys.argv[1] == "check-storage" and not response["ready"]:
                 raise SetupError("Dedicated storage is not ready; inspect the storage journal")
         else:
-            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|prepare-forensic|forensic-status|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage")
+            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|prepare-forensic|forensic-status|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage|archive-status|install-archive|archive-batches|replay-archive")
         print(json.dumps(response))
         return 0
-    except (SetupError, atls_forensics.ForensicVerificationError, ValueError, OSError) as error:
+    except (SetupError, atls_archive.ArchiveError, atls_forensics.ForensicVerificationError, ValueError, OSError) as error:
         print(f"ATLS setup: {error}", file=sys.stderr)
         return 2
 

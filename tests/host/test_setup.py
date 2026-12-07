@@ -45,8 +45,8 @@ class SetupTests(unittest.TestCase):
         config = setup.configuration(request())
         pools = setup.budgets(config)
         minimum_free = setup.volume_bytes(pools["future_archive"]) + pools["headroom"]
-        for free in (minimum_free - 1, minimum_free):
-            with self.subTest(free=free), tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+        for free, is_appliance in ((minimum_free - 1, True), (minimum_free, True), (minimum_free, False)):
+            with self.subTest(free=free, is_appliance=is_appliance), tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
                 root = Path(work)
                 state = root / "storage.json"
                 state.write_text(json.dumps({"disk_identity": host()["disks"][0]}))
@@ -60,7 +60,7 @@ class SetupTests(unittest.TestCase):
                     "ready": True, "configuration": config,
                 }))
                 stack.enter_context(mock.patch.object(setup, "inventory", return_value=host()))
-                stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
+                stack.enter_context(mock.patch.object(setup, "appliance", return_value=is_appliance))
                 stack.enter_context(mock.patch.object(setup, "named_volumes", return_value=set()))
                 query = stack.enter_context(mock.patch.object(setup, "run_json", side_effect=[
                     {"report": [{"vg": [{
@@ -74,7 +74,7 @@ class SetupTests(unittest.TestCase):
                 ]))
                 plan = setup.archive_storage_plan()
                 self.assertEqual(plan["resource_checks_passed"], free == minimum_free)
-                self.assertFalse(plan["allocation_available"])
+                self.assertEqual(plan["allocation_available"], free == minimum_free and is_appliance)
                 self.assertEqual(plan["additional_bytes_required"], minimum_free - free)
                 self.assertEqual(plan["archive_volume_bytes"], setup.volume_bytes(pools["future_archive"]))
                 self.assertEqual(plan["headroom_bytes"], pools["headroom"])

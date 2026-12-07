@@ -11,7 +11,9 @@ function fixture() {
   const html = fs.readFileSync(path.join(path.dirname(process.env.ARCHIVE_JS), "index.html"), "utf8");
   for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
     elements.set(id, {
-      disabled: false, hidden: false, value: "", textContent: "",
+      disabled: false, hidden: false, value: "", textContent: "", children: [],
+      replaceChildren() { this.children = []; this.value = ""; },
+      append(child) { if (!this.children.length) this.value = child.value; this.children.push(child); },
       addEventListener(name, callback) { this[name] = callback; }
     });
   }
@@ -20,17 +22,22 @@ function fixture() {
   let plan = { schema_version: 1, mode: "preview-only", storage_ready: false,
     allocation_available: false, blockers: ["Prepare storage first"] };
   let storage = { ready: false, phase: "unprepared" };
+  let service = { enabled: false, phase: "unconfigured", installation_available: false };
+  let batchList = { batches: [], next_cursor: "" };
+  let replay = { index: "atls-replay-" + "a".repeat(32), events: 1, batch_sha256: "b".repeat(64) };
   let failure = "";
   let submitted = null;
   const cockpit = {
     spawn(args, options) {
       assert.equal(args[0], "/usr/libexec/atls-setup");
-      assert.ok(["archive-storage-plan", "archive-storage-status", "prepare-archive-storage"].includes(args[1]));
+      assert.ok(["archive-storage-plan", "archive-storage-status", "prepare-archive-storage",
+        "archive-status", "install-archive", "archive-batches", "replay-archive"].includes(args[1]));
       assert.equal(options.superuser, "require");
       calls.push(args[1]);
-      if (args[1] !== "prepare-archive-storage")
+      if (!["prepare-archive-storage", "install-archive", "archive-batches", "replay-archive"].includes(args[1]))
         return failure ? Promise.reject(new Error(failure)) :
-          Promise.resolve(JSON.stringify(args[1] === "archive-storage-plan" ? plan : storage));
+          Promise.resolve(JSON.stringify(args[1] === "archive-storage-plan" ? plan :
+            args[1] === "archive-status" ? service : storage));
       let respond;
       let reject;
       const operation = new Promise((resolve, fail) => { respond = resolve; reject = fail; });
@@ -39,18 +46,22 @@ function fixture() {
         if (failure)
           reject(new Error(failure));
         else
-          respond(JSON.stringify(storage));
+          respond(JSON.stringify(args[1] === "install-archive" ? service :
+            args[1] === "archive-batches" ? batchList : args[1] === "replay-archive" ? replay : storage));
       };
       return operation;
     }
   };
   vm.runInNewContext(fs.readFileSync(process.env.ARCHIVE_JS, "utf8"), {
-    document: { getElementById: id => elements.get(id) ?? null }, cockpit
+    document: { getElementById: id => elements.get(id) ?? null, createElement: () => ({}) }, cockpit
   });
   return {
     get, calls, submitted: () => submitted,
     plan(value) { plan = value; },
     storage(value) { storage = value; },
+    service(value) { service = value; },
+    batches(value) { batchList = value; },
+    replay(value) { replay = value; },
     fail(value) { failure = value; }
   };
 }
@@ -66,11 +77,55 @@ test("reports a read-only archive capacity preview without claiming installation
     archive_budget_bytes: 500e9, archive_volume_bytes: 511e9, headroom_bytes: 150e9,
     additional_bytes_required: 0
   });
+
   await app.get("preview").click();
   assert.match(app.get("status").textContent, /Capacity checks passed/);
   assert.match(app.get("status").textContent, /511.00 GB/);
-  assert.match(app.get("status").textContent, /allocation and installation are unavailable/);
+  assert.match(app.get("status").textContent, /allocation is unavailable/);
   assert.deepEqual(app.calls, ["archive-storage-plan", "archive-storage-plan"]);
+});
+
+test("browses and replays the selected batch only after confirmation", async () => {
+  const app = fixture();
+  app.service({ enabled: true, phase: "ready", service: "active", retention_days: 30, usage_percent: 5 });
+  app.batches({ batches: [{ key: "ingest/test.json.gz", etag: '"abc"', size: 23,
+    modified: "2026-12-07T08:00:00+00:00" }], next_cursor: "next" });
+  await app.get("service-refresh").click();
+  await app.get("browse").click();
+  assert.deepEqual(app.submitted(), { cursor: "" });
+  assert.equal(app.get("batch").children.length, 1);
+  assert.equal(app.get("next").disabled, false);
+  await app.get("replay-form").submit({ preventDefault() {} });
+  assert.match(app.get("replay-error").textContent, /REPLAY ARCHIVE/);
+  app.get("replay-confirmation").value = "REPLAY ARCHIVE";
+  await app.get("replay-form").submit({ preventDefault() {} });
+  assert.deepEqual(app.submitted(), { key: "ingest/test.json.gz", etag: '"abc"', confirmation: "REPLAY ARCHIVE" });
+  assert.match(app.get("replay-status").textContent, /Replayed 1 events into atls-replay-/);
+  assert.equal(app.get("replay-confirmation").value, "");
+  await app.get("next").click();
+  assert.deepEqual(app.submitted(), { cursor: "next" });
+});
+
+test("keeps installation disabled while appliance qualification is required", async () => {
+  const app = fixture();
+  app.service({ enabled: false, phase: "unconfigured", installation_available: false, qualification_required: true });
+  await app.get("service-refresh").click();
+  assert.equal(app.get("install-fields").disabled, true);
+  assert.match(app.get("service-status").textContent, /unavailable until appliance qualification/);
+});
+
+test("clears stale batch selection when service status refresh fails", async () => {
+  const app = fixture();
+  app.service({ enabled: true, phase: "ready", service: "active", retention_days: 30, usage_percent: 5 });
+  app.batches({ batches: [{ key: "ingest/test.json.gz", etag: '"abc"', size: 23, modified: "now" }], next_cursor: "" });
+  await app.get("service-refresh").click();
+  await app.get("browse").click();
+  assert.equal(app.get("replay-fields").disabled, false);
+  app.fail("status unavailable");
+  await app.get("service-refresh").click();
+  assert.equal(app.get("browse").disabled, true);
+  assert.equal(app.get("replay-fields").disabled, true);
+  assert.equal(app.get("batch").children.length, 0);
 });
 
 test("surfaces blockers and rejects inconsistent allocation or failed inspections", async () => {
@@ -162,9 +217,33 @@ test("invalidates a reviewed plan on refresh or failure and reports recovery", a
     "archive-storage-plan", "archive-storage-status", "archive-storage-plan",
     "prepare-archive-storage", "archive-storage-status"
   ]);
-  app.storage({ ready: true, phase: "ready", service_enabled: true,
+  app.storage({ ready: true, phase: "ready", service_enabled: "unexpected",
     filesystem_uuid: "unexpected", archive_budget_bytes: 500e9 });
   await app.get("storage-refresh").click();
   assert.match(app.get("error").textContent, /Invalid archive storage status/);
   assert.match(app.get("storage-status").textContent, /verification failed/);
+});
+
+test("installs only with explicit confirmation and reports recovery failures", async () => {
+  const app = fixture();
+  app.service({ enabled: false, phase: "unconfigured", installation_available: true });
+  await app.get("service-refresh").click();
+  assert.equal(app.get("install-fields").disabled, false);
+  app.get("retention").value = "30";
+  app.get("install-confirmation").value = "wrong";
+  await app.get("install-form").submit({ preventDefault() {} });
+  assert.match(app.get("service-error").textContent, /INSTALL ARCHIVE/);
+  assert.equal(app.submitted(), null);
+  app.get("install-confirmation").value = "INSTALL ARCHIVE";
+  app.service({ enabled: true, phase: "ready", service: "active", retention_days: 30, usage_percent: 5 });
+  await app.get("install-form").submit({ preventDefault() {} });
+  assert.deepEqual(app.submitted(), { confirmation: "INSTALL ARCHIVE", retention_days: 30 });
+  assert.match(app.get("service-status").textContent, /service active/);
+  assert.equal(app.get("install-confirmation").value, "");
+  assert.equal(app.get("install-fields").disabled, true);
+  app.service({ enabled: false, phase: "failed", step: "provisioning-bucket",
+    error: "connection failed", recovery_required: true });
+  await app.get("service-refresh").click();
+  assert.match(app.get("service-status").textContent, /recovery required.*connection failed/i);
+  assert.equal(app.get("install-fields").disabled, true);
 });

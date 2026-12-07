@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
+import base64
 import hashlib
 import os
 import platform
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError, ConnectionClosedError, EndpointConnectionError
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from components.host import atls_archive
+
 
 IMAGE = "docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d"
+VECTOR_IMAGE = "docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
 NAME = "atls-rustfs-qualification-" + uuid.uuid4().hex[:12]
 
 
@@ -45,6 +52,114 @@ def ready(s3):
     raise RuntimeError("RustFS S3 did not become ready in 60 seconds")
 
 
+def expect_denied(action):
+    try:
+        action()
+    except ClientError as error:
+        if error.response["ResponseMetadata"]["HTTPStatusCode"] != 403:
+            raise
+    else:
+        raise AssertionError("Restricted archive credential was allowed a forbidden operation")
+
+
+def check_vector_archive(work, endpoint, s3, writer_access, writer_secret):
+    assets = Path(__file__).resolve().parents[2] / "components" / "vector"
+    directory = Path(work) / "vector"
+    directory.mkdir()
+    data = directory / "data"
+    data.mkdir()
+    (directory / "global.yaml").write_text("data_dir: /data\n")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    (directory / "syslog-tcp.yaml").write_text(
+        (assets / "syslog-tcp.yaml").read_text().replace("127.0.0.1:514", f"127.0.0.1:{port}"))
+    (directory / "envelope.yaml").write_text((assets / "envelope.yaml").read_text())
+    (directory / "archive-sink.yaml").write_text(
+        (assets / "archive-sink.yaml").read_text()
+        .replace("https://127.0.0.1:9000", endpoint)
+        .replace("atls-operational", "operational")
+        .replace("__APPLIANCE_ID__", "qualification")
+        .replace("/run/atls/archive/ca.crt", "/work/rustfs_cert.pem"))
+    credentials = directory / "credentials"
+    credentials.write_text(f"[default]\naws_access_key_id={writer_access}\naws_secret_access_key={writer_secret}\n")
+    credentials.chmod(0o600)
+    container = NAME + "-vector"
+    created = False
+
+    def send(message):
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
+                    connection.sendall(message + b"\n")
+                return
+            except ConnectionRefusedError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
+
+    def wait_for(message, parse_status):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            objects = s3.list_objects_v2(Bucket="operational", Prefix="ingest/appliance=qualification/")
+            for entry in objects.get("Contents", []):
+                compressed = s3.get_object(Bucket="operational", Key=entry["Key"])["Body"].read()
+                events = atls_archive.decode_batch(compressed)
+                for event in events:
+                    if base64.b64decode(event["original_payload_base64"]) == message:
+                        if (event["transport"] != "syslog_tcp" or not event["event_id"] or
+                                event["parse_status"] != parse_status):
+                            raise AssertionError("Archived raw envelope is incomplete")
+                        received = datetime.fromisoformat(event["received_at"].replace("Z", "+00:00"))
+                        if f"/date={received.date().isoformat()}/" not in entry["Key"]:
+                            raise AssertionError("Archive key does not use the envelope receive date")
+                        return
+            time.sleep(1)
+        raise AssertionError("Vector did not deliver the expected raw envelope to RustFS")
+
+    try:
+        command(
+            "podman", "run", "-d", "--pull=never", "--name", container,
+            "--network=host", "--userns=keep-id", "--user", f"{os.getuid()}:{os.getgid()}",
+            "--cap-drop=all", "--security-opt", "no-new-privileges", "--security-opt", "label=disable",
+            "--memory=512m", "--pids-limit=256", "-v", f"{directory}:/work/vector:ro",
+            "-v", f"{work}/rustfs_cert.pem:/work/rustfs_cert.pem:ro",
+            "-v", f"{data}:/data:rw", "-e", "AWS_SHARED_CREDENTIALS_FILE=/work/vector/credentials",
+            "-e", "AWS_EC2_METADATA_DISABLED=true", VECTOR_IMAGE,
+            "--config-dir", "/work/vector",
+        )
+        created = True
+        first = b"<34>1 2026-12-04T06:00:00Z host.example test 123 ID47 - archive-before-outage"
+        send(first)
+        wait_for(first, "parsed")
+        unparsed = b"unparseable-message-archive-test"
+        send(unparsed)
+        wait_for(unparsed, "unparsed")
+        print("PASS Vector stored a compressed raw envelope with restricted writer credentials", flush=True)
+
+        command("podman", "stop", "-t", "10", NAME)
+        second = b"<34>1 2026-12-04T06:00:00Z host.example test 123 ID47 - archive-during-outage"
+        send(second)
+        time.sleep(3)
+        command("podman", "kill", "--signal", "KILL", container)
+        command("podman", "start", NAME)
+        ready(s3)
+        command("podman", "start", container)
+        wait_for(second, "parsed")
+        print("PASS buffered archive delivery after RustFS outage and Vector crash", flush=True)
+    finally:
+        if created:
+            if sys.exc_info()[0] is not None:
+                logs = subprocess.run(
+                    ["podman", "logs", "--tail", "60", container],
+                    text=True, capture_output=True, check=False,
+                )
+                print((logs.stdout + logs.stderr).replace(writer_access, "[redacted]")
+                      .replace(writer_secret, "[redacted]"), file=sys.stderr)
+            subprocess.run(["podman", "rm", "-f", container], check=True, stdout=subprocess.DEVNULL)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run without Python optimization so qualification assertions are enforced")
@@ -52,6 +167,8 @@ def main():
         raise RuntimeError("Run as a non-root user on an ARM64 Podman host")
     access = "atls" + secrets.token_hex(8)
     secret = secrets.token_hex(24)
+    writer_access = "writer" + secrets.token_hex(8)
+    writer_secret = secrets.token_hex(24)
     container_created = False
     volume_created = False
     with tempfile.TemporaryDirectory(prefix="atls-rustfs-qualification-") as work:
@@ -63,18 +180,25 @@ def main():
              "-keyout", key, "-out", cert],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        Path(work, "access-key").write_text(access)
+        Path(work, "secret-key").write_text(secret)
+        os.chmod(Path(work, "access-key"), 0o600)
+        os.chmod(Path(work, "secret-key"), 0o600)
         try:
             command("podman", "volume", "create", NAME)
             volume_created = True
             command(
                 "podman", "run", "-d", "--pull=never", "--name", NAME,
                 "--userns=keep-id", "--user", f"{os.getuid()}:{os.getgid()}",
-                "--security-opt", "label=disable",
+                "--security-opt", "label=disable", "--read-only", "--cap-drop=all",
+                "--security-opt", "no-new-privileges",
+                "--tmpfs", "/logs:rw,size=16m,mode=0777",
+                "--tmpfs", "/tmp:rw,size=16m,mode=1777",
                 "-p", "127.0.0.1::9000",
                 "-v", f"{NAME}:/data:U",
                 "-v", f"{work}:/tls:ro",
-                "-e", f"RUSTFS_ACCESS_KEY={access}",
-                "-e", f"RUSTFS_SECRET_KEY={secret}",
+                "-e", "RUSTFS_ACCESS_KEY_FILE=/tls/access-key",
+                "-e", "RUSTFS_SECRET_KEY_FILE=/tls/secret-key",
                 "-e", "RUSTFS_TLS_PATH=/tls",
                 "-e", "RUSTFS_CONSOLE_ENABLE=false",
                 "-e", "RUSTFS_OBS_LOGGER_LEVEL=error",
@@ -96,16 +220,34 @@ def main():
                 raise AssertionError("Invalid S3 credentials were accepted")
             print("PASS invalid credentials denied", flush=True)
 
-            s3.create_bucket(Bucket="operational")
-            lifecycle = {"Rules": [{"ID": "expire", "Status": "Enabled",
-                                    "Filter": {"Prefix": ""}, "Expiration": {"Days": 30}}]}
-            s3.put_bucket_lifecycle_configuration(Bucket="operational", LifecycleConfiguration=lifecycle)
+            atls_archive.create_bucket(s3, "operational", 30)
             rules = s3.get_bucket_lifecycle_configuration(Bucket="operational")["Rules"]
             assert rules[0]["Expiration"]["Days"] == 30
+            assert rules[0]["AbortIncompleteMultipartUpload"]["DaysAfterInitiation"] == 1
             payload = b"atls-rustfs-qualification-payload"
             s3.put_object(Bucket="operational", Key="test/object", Body=payload)
             assert s3.get_object(Bucket="operational", Key="test/object")["Body"].read() == payload
+            etag = s3.head_object(Bucket="operational", Key="test/object")["ETag"]
+            assert s3.get_object(Bucket="operational", Key="test/object", IfMatch=etag)["Body"].read() == payload
+            try:
+                s3.get_object(Bucket="operational", Key="test/object", IfMatch='"00000000000000000000000000000000"')
+            except ClientError as error:
+                if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                    raise
+            else:
+                raise AssertionError("Mismatched object ETag was not rejected")
             print("PASS operational upload/download and lifecycle configuration", flush=True)
+
+            atls_archive.create_writer(endpoint, cert, access, secret, "operational",
+                                       writer_access, writer_secret)
+            writer = client(endpoint, cert, writer_access, writer_secret)
+            writer.put_object(Bucket="operational", Key="ingest/test", Body=payload)
+            assert s3.get_object(Bucket="operational", Key="ingest/test")["Body"].read() == payload
+            expect_denied(lambda: writer.get_object(Bucket="operational", Key="ingest/test"))
+            expect_denied(lambda: writer.delete_object(Bucket="operational", Key="ingest/test"))
+            expect_denied(lambda: writer.put_object(Bucket="operational", Key="outside/test", Body=payload))
+            print("PASS restricted archive writer and denied read, delete, and out-of-prefix writes", flush=True)
+            check_vector_archive(work, endpoint, s3, writer_access, writer_secret)
 
             s3.create_bucket(Bucket="forensic", ObjectLockEnabledForBucket=True)
             lock = {"ObjectLockEnabled": "Enabled", "Rule": {
@@ -159,8 +301,10 @@ def main():
                         ["podman", "logs", "--tail", "40", NAME],
                         text=True, capture_output=True, check=False,
                     )
-                    print((logs.stdout + logs.stderr).replace(access, "[redacted]").replace(secret, "[redacted]"),
-                          file=sys.stderr)
+                    output = logs.stdout + logs.stderr
+                    for sensitive in (access, secret, writer_access, writer_secret):
+                        output = output.replace(sensitive, "[redacted]")
+                    print(output, file=sys.stderr)
                 subprocess.run(["podman", "rm", "-f", NAME], check=True, stdout=subprocess.DEVNULL)
             if volume_created:
                 subprocess.run(["podman", "volume", "rm", NAME], check=True, stdout=subprocess.DEVNULL)

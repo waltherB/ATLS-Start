@@ -26,6 +26,7 @@ COPY .cache/images/rustfs-arm64.oci /usr/share/atls/images/rustfs-arm64.oci
 RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll && \
     install -m 0755 /usr/share/atls/host/atls_setup.py /usr/libexec/atls-setup && \
     install -m 0644 /usr/share/atls/host/atls_search.py /usr/libexec/atls_search.py && \
+    install -m 0644 /usr/share/atls/host/atls_archive.py /usr/libexec/atls_archive.py && \
     install -m 0644 /usr/share/atls/host/atls_forensics.py /usr/libexec/atls_forensics.py && \
     install -m 0644 /usr/share/atls/host/atls_dashboards.py /usr/libexec/atls_dashboards.py && \
     install -m 0755 /usr/share/atls/host/atls-load-cockpit /usr/libexec/atls-load-cockpit && \

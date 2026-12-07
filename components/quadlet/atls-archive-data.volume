@@ -1,0 +1,12 @@
+[Unit]
+Description=ATLS local archive persistent data
+ConditionPathExists=/etc/atls/storage-ready
+RequiresMountsFor=/var/lib/atls/data/archive
+
+[Volume]
+VolumeName=atls-archive-data
+UID=10001
+GID=10001
+Type=none
+Device=/var/lib/atls/data/archive/data
+Options=bind

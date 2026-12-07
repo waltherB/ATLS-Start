@@ -18,7 +18,7 @@
   <main>
     <h1>ATLS Simple</h1>
     <p>This is a development preview. Disk preparation is available only after explicit confirmation.
-      Logging requires separate, explicit activation. Optional modules are unavailable.</p>
+      Logging and optional services require separate, explicit activation.</p>
     <section aria-labelledby="setup-heading">
       <h2 id="setup-heading">Dedicated-disk setup</h2>
       <p>Review sizing, storage budgets, retention, and proposed listeners before provisioning.
@@ -172,10 +172,9 @@
     </section>
     <section aria-labelledby="archive-heading">
       <h2 id="archive-heading">Local archive storage</h2>
-      <p>Inspect the prepared data disk's unallocated capacity before a future local S3 archive
-        is installed. The preview is read-only and preserves the profile's headroom.</p>
-      <p><strong>Storage preparation will only be offered after qualification.
-        Local archive installation and ingestion are not available yet.</strong></p>
+      <p>Inspect the prepared data disk's unallocated capacity before installing a local S3 archive.
+        The preview is read-only and preserves the profile's headroom.</p>
+      <p><strong>Preparing storage does not install the archive or enable ingestion.</strong></p>
       <button id="archive-storage-refresh" type="button">Check archive storage</button>
       <p id="archive-storage-status" role="status"></p>
       <button id="archive-preview" type="button">Preview archive storage</button>
@@ -190,14 +189,48 @@
         <button id="archive-prepare" type="button">Prepare archive storage</button>
       </div>
       <p id="archive-error" role="alert"></p>
+      <h3>Local S3 archive</h3>
+      <p><strong>Installation is disabled until appliance qualification is complete.</strong></p>
+      <p>Installation briefly stops ingest. Archive storage is local to this appliance and is not
+        an offsite backup. Retention is a target, not a capacity guarantee.</p>
+      <button id="archive-service-refresh" type="button">Check archive service</button>
+      <p id="archive-service-status" role="status"></p>
+      <form id="archive-install-form">
+        <fieldset id="archive-install-fields" disabled>
+          <label for="archive-retention">Archive retention in days (1-30)</label>
+          <input id="archive-retention" type="number" min="1" max="30" step="1" value="30" required>
+          <label for="archive-install-confirmation">Type INSTALL ARCHIVE to confirm</label>
+          <input id="archive-install-confirmation" type="text" autocomplete="off" spellcheck="false">
+          <button type="submit">Install local archive</button>
+        </fieldset>
+      </form>
+      <p id="archive-service-error" role="alert"></p>
+      <h3>Browse and replay a batch</h3>
+      <p>Replay creates a separate search index using administrator access. It does not replace
+        live logs. Replay indexes require manual cleanup; a calculated hash does not authenticate
+        the archive against tampering.</p>
+      <button id="archive-browse" type="button" disabled>Browse archive batches</button>
+      <button id="archive-next" type="button" disabled>Next page</button>
+      <p id="archive-browse-status" role="status"></p>
+      <form id="archive-replay-form">
+        <fieldset id="archive-replay-fields" disabled>
+          <label for="archive-batch">Archive batch</label>
+          <select id="archive-batch"></select>
+          <label for="archive-replay-confirmation">Type REPLAY ARCHIVE to confirm</label>
+          <input id="archive-replay-confirmation" type="text" autocomplete="off" spellcheck="false">
+          <button type="submit">Replay selected batch</button>
+        </fieldset>
+      </form>
+      <p id="archive-replay-status" role="status"></p>
+      <p id="archive-replay-error" role="alert"></p>
     </section>
     <section aria-labelledby="forensics-heading">
       <h2 id="forensics-heading">Forensic destination preparation</h2>
       <p>Verify and save a dedicated HTTPS S3 destination with versioning and a 30-day
         COMPLIANCE Object Lock default. This check is read-only and does not change the bucket.
         Credentials are saved in a root-only file on the appliance.</p>
-      <p><strong>This prepares a connection only. Forensic delivery, local archive installation,
-        buffering, and preservation-mode protection are not implemented or enabled.</strong></p>
+      <p><strong>This prepares a connection only. Forensic delivery, forensic buffering,
+        and forensic preservation-mode protection are not implemented or enabled.</strong></p>
       <button id="forensics-refresh" type="button">Check forensic destination</button>
       <p id="forensics-status" role="status"></p>
       <form id="forensics-form">

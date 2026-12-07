@@ -1,0 +1,30 @@
+transforms:
+  archive_envelope:
+    type: remap
+    inputs:
+      - raw_envelope
+    source: '.timestamp = .received_at'
+sinks:
+  archive:
+    type: aws_s3
+    inputs:
+      - archive_envelope
+    endpoint: https://127.0.0.1:9000
+    region: us-east-1
+    bucket: atls-operational
+    force_path_style: true
+    key_prefix: "ingest/appliance=__APPLIANCE_ID__/date=%F/"
+    filename_append_uuid: true
+    compression: gzip
+    encoding:
+      codec: json
+    batch:
+      timeout_secs: 5
+    tls:
+      ca_file: /run/atls/archive/ca.crt
+      verify_certificate: true
+      verify_hostname: true
+    buffer:
+      type: disk
+      max_size: 536870912
+      when_full: block
