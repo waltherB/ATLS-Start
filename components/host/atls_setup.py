@@ -1263,7 +1263,7 @@ def replay_archive(value: object) -> dict[str, object]:
         }
         atomic_write(journal, json.dumps(record, sort_keys=True, indent=2) + "\n")
         try:
-            template = mapping(json.loads((SEARCH_ASSETS / "log-template.json").read_text()), "Search template")
+            template = mapping(json.loads((SEARCH / "log-template.json").read_text()), "Search template")
             result = atls_archive.replay_batch(
                 compressed, index, template,
                 lambda method, resource, payload: atls_search.api(SEARCH, method, resource, payload),
@@ -1334,13 +1334,14 @@ def search_status() -> dict[str, object]:
             raise SetupError("Search bundle exists without a journal; recovery inspection is required")
         return {"prepared": False, "phase": "unprepared", "applications_enabled": False}
     record = mapping(json.loads(SEARCH_STATE.read_text()), "Search journal")
-    if record.get("schema_version") not in (1, 2):
+    if record.get("schema_version") not in (1, 2, 3):
         raise SetupError("Unsupported search journal version")
     if record.get("phase") != "prepared":
         return {"prepared": False, "phase": record.get("phase"), "error": record.get("error"),
                 "recovery_required": True, "applications_enabled": False}
     legacy = record["schema_version"] == 1
-    atls_search.verify_bundle(SEARCH, mapping(record.get("files"), "Search manifest"), command, legacy=legacy)
+    atls_search.verify_bundle(SEARCH, mapping(record.get("files"), "Search manifest"), command,
+                              legacy=legacy, retention_only=record["schema_version"] == 2)
     fingerprint = record.get("ca_fingerprint_sha256")
     if not isinstance(fingerprint, str) or not fingerprint:
         raise SetupError("Search journal is missing its CA fingerprint")
@@ -1355,6 +1356,7 @@ def search_status() -> dict[str, object]:
     return {"prepared": True, "phase": "prepared", "users": atls_search.USERS,
             "ca_fingerprint_sha256": fingerprint,
             "retention_prepared": not legacy,
+            "enrichment_prepared": record["schema_version"] == 3,
             "retention_days": None if legacy else config["retention_days"],
             "applications_enabled": RUNTIME_STATE.is_file() and runtime_record().get("phase") in ("ready", "preservation")}
 
@@ -1377,7 +1379,7 @@ def prepare_search(value: object) -> dict[str, object]:
         SEARCH_STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(SEARCH_STATE.parent, 0o700)
         record: dict[str, object] = {
-            "schema_version": 2, "phase": "preparing", "retention_days": config["retention_days"],
+            "schema_version": 3, "phase": "preparing", "retention_days": config["retention_days"],
             "audit_uid": Path("/proc/self/loginuid").read_text().strip(),
             "created_at": int(time.time()),
         }
@@ -1981,7 +1983,8 @@ def install_dashboards(value: object) -> dict[str, object]:
             command(["/usr/bin/systemctl", "daemon-reload"])
             command(["/usr/bin/systemctl", "start", "atls-dashboards.service"], timeout=180)
             wait_dashboards(address, hostname)
-            atls_dashboards.bootstrap_default(api, address, hostname, str(DASHBOARDS_CERT))
+            atls_dashboards.bootstrap_default(api, address, hostname, str(DASHBOARDS_CERT),
+                                             log_views=search_status().get("enrichment_prepared") is True)
             command(["/usr/bin/firewall-cmd", "--zone=public", "--permanent", "--add-port=5601/tcp"])
             permanent_port_added = True
             command(["/usr/bin/firewall-cmd", "--zone=public", "--add-port=5601/tcp"])
@@ -2156,11 +2159,14 @@ def activate_runtime(value: object) -> dict[str, object]:
             wait_search(initialized=False)
             bootstrap_search(record)
             wait_search(initialized=True)
-            for resource, filename in (
-                ("_plugins/_ism/policies/atls-retention", "retention-policy.json"),
+            resources = [("_plugins/_ism/policies/atls-retention", "retention-policy.json")]
+            if prepared.get("enrichment_prepared"):
+                resources.append(("_ingest/pipeline/atls-log-enrichment-v1", "log-enrichment-pipeline.json"))
+            resources.extend([
                 ("_index_template/atls-logs", "log-template.json"),
                 ("atls-logs-000001", "bootstrap-index.json"),
-            ):
+            ])
+            for resource, filename in resources:
                 atls_search.api(SEARCH, "PUT", resource, json.loads((SEARCH / filename).read_text()))
             installed = mapping(atls_search.api(SEARCH, "GET", "_plugins/_ism/policies/atls-retention"), "Installed policy")
             policy = mapping(installed.get("policy"), "Installed retention")

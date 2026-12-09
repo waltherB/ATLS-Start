@@ -6,6 +6,7 @@ search_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb52
 vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
 node_image="docker.io/library/node@sha256:dbfc182a6fa77abdfded8170166d26879e4ed30401683c2e46f1acd5ba55805d"
 dashboards_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd"
+helper_image="${ATLS_TEST_HELPER_IMAGE:-localhost/atls-simple-foundation:dev-arm64}"
 prepared_search="${ATLS_TEST_SEARCH_ENROLLMENT:-no}"
 test_dashboards="${ATLS_TEST_DASHBOARDS:-no}"
 test_lifecycle="${ATLS_TEST_ISM_LIFECYCLE:-yes}"
@@ -34,8 +35,8 @@ for tool in podman openssl; do
     command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
 if [[ $prepared_search == yes ]]; then
-    podman image exists localhost/atls-simple-foundation:dev-arm64 || {
-        echo "Build the current foundation container before testing search enrollment" >&2
+    podman image exists "$helper_image" || {
+        echo "Build the current foundation container before testing search enrollment (or set ATLS_TEST_HELPER_IMAGE)" >&2
         exit 1
     }
 fi
@@ -125,7 +126,7 @@ if [[ $prepared_search == yes ]]; then
         --volume "$work:/certs:rw" --volume "$project_dir/tests/host/search_bundle.py:/test.py:ro" \
         --env ATLS_DISPOSABLE_SEARCH_TEST=yes --env PYTHONDONTWRITEBYTECODE=1 \
         --env PYTHONPATH=/usr/share/atls/host --entrypoint /usr/bin/python3 \
-        localhost/atls-simple-foundation:dev-arm64 /test.py
+        "$helper_image" /test.py
 else
     if ! make_certificates >"$work/openssl.log" 2>&1; then
         tail -n 20 "$work/openssl.log" >&2
@@ -239,7 +240,11 @@ run_vector() {
         --config /component/envelope.yaml --config /component/search-sink.yaml \
         --config /tests/stdin.yaml)
     if [[ $1 == events ]]; then
-        printf '<34>1 2003-10-11T22:14:15.003Z host.example su 123 ID47 - login failed\ninvalid:\xff\n' |
+        printf '%s\n%s\n%s\n%s\n' \
+            '<34>1 2003-10-11T22:14:15.003Z host.example su 123 ID47 - login failed' \
+            '<189>Nov 18 10:11:12 router %SYS-5-CONFIG_I: Configured from console' \
+            '<166>1 2026-12-09T12:00:00Z firewall.example ASA - - - %ASA-6-302013: Built outbound TCP connection' \
+            "$(printf 'invalid:\xff')" |
             podman start -a -i "$helper"
     else
         podman start -a -i "$helper" </dev/null
@@ -280,7 +285,7 @@ if [[ $test_dashboards == yes ]]; then
         --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/component \
         --volume "$work:/certs:rw" --volume "$project_dir/components/host:/component:ro" \
         --volume "$project_dir/tests/host/dashboards_security.py:/test.py:ro" \
-        --entrypoint /usr/bin/python3 localhost/atls-simple-foundation:dev-arm64 /test.py
+        --entrypoint /usr/bin/python3 "$helper_image" /test.py
     run_dashboards_test() {
         run_helper --memory 256m --env "PHASE=$1" \
             --volume "$work:/certs:rw" \
@@ -298,7 +303,7 @@ if [[ $test_dashboards == yes ]]; then
         --env ATLS_DASHBOARDS_BOOTSTRAP=yes --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/component \
         --volume "$work:/certs:rw" --volume "$project_dir/components/host:/component:ro" \
         --volume "$project_dir/tests/host/dashboards_security.py:/test.py:ro" \
-        --entrypoint /usr/bin/python3 localhost/atls-simple-foundation:dev-arm64 /test.py
+        --entrypoint /usr/bin/python3 "$helper_image" /test.py
     run_dashboards_test verify
     echo "Isolated Dashboards HTTPS and role tests passed"
 fi

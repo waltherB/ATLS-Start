@@ -110,12 +110,57 @@ if (process.env.PHASE === "lifecycle") {
             const policy = JSON.parse(readFileSync("/certs/bundle/retention-policy.json", "utf8"));
             await expectStatus("admin", "PUT", "/_plugins/_ism/policies/atls-retention", 201, policy);
         }
+        const pipeline = JSON.parse(readFileSync(
+            preparedSearch ? "/certs/bundle/log-enrichment-pipeline.json" : "/component/log-enrichment-pipeline.json",
+            "utf8"));
+        await expectStatus("admin", "PUT", "/_ingest/pipeline/atls-log-enrichment-v1", 200, pipeline);
         await expectStatus("admin", "PUT", "/_index_template/atls-logs", 200, template);
         await expectStatus("admin", "PUT", "/atls-logs-000001", 200, preparedSearch ?
             JSON.parse(readFileSync("/certs/bundle/bootstrap-index.json", "utf8")) : {
             aliases: { "atls-logs-write": { is_write_index: true } },
         });
         await expectStatus("admin", "PUT", "/private-sentinel/_doc/1", 201, { message: "private" });
+    });
+    test("enrichment recognizes Cisco codes and common Unix services without guessing other formats", async () => {
+        const inputs = [
+            { parse_status: "parsed", syslog: { message: "%SYS-5-CONFIG_I: Configured from console" } },
+            { parse_status: "parsed", syslog: { message: "%ASA-6-302013: Built outbound TCP connection" } },
+            { parse_status: "parsed", syslog: { message: "switch: %ETHPORT-5-IF_DOWN: Interface down" } },
+            { parse_status: "parsed", syslog: { appname: "%SYS-5-CONFIG_I", message: "Configured from console" } },
+            { parse_status: "parsed", syslog: { appname: "sshd", message: "Failed password" } },
+            { parse_status: "parsed", syslog: { appname: "sudo", message: "session opened" } },
+            { parse_status: "parsed", syslog: { message: "A non-Cisco event with 50% usage" } },
+            { parse_status: "parsed", syslog: { message: "%SYS-9-INVALID: Bad severity" } },
+            { parse_status: "unparsed", original_payload_base64: "cmF3" },
+        ];
+        const result = await expectStatus("admin", "POST", "/_ingest/pipeline/atls-log-enrichment-v1/_simulate", 200,
+            { docs: inputs.map(_source => ({ _source })) });
+        const documents = result.docs.map(doc => {
+            assert.ok(doc.doc, JSON.stringify(doc));
+            return doc.doc._source;
+        });
+        assert.deepEqual(documents.map(doc => doc.log_profile), [
+            "cisco", "cisco", "cisco", "cisco", "unix_service", "unix_service", "other", "other", "unparsed",
+        ]);
+        assert.deepEqual(documents[0].cisco, { facility: "SYS", severity: "5", mnemonic: "CONFIG_I" });
+        assert.deepEqual(documents[1].cisco, { facility: "ASA", severity: "6", mnemonic: "302013" });
+        assert.deepEqual(documents[2].cisco, { facility: "ETHPORT", severity: "5", mnemonic: "IF_DOWN" });
+        assert.deepEqual(documents[3].cisco, { facility: "SYS", severity: "5", mnemonic: "CONFIG_I" });
+        assert.equal(documents[8].original_payload_base64, "cmF3");
+    });
+    test("a rollover index inherits the enrichment pipeline", async () => {
+        await expectStatus("admin", "PUT", "/atls-logs-qualification-000001", 200, {
+            aliases: { "atls-rollover-qualification": { is_write_index: true } },
+        });
+        const rolled = await expectStatus("admin", "POST", "/atls-rollover-qualification/_rollover", 200, {});
+        assert.equal(rolled.rolled_over, true);
+        const indexed = await expectStatus("admin", "POST", "/atls-rollover-qualification/_doc?refresh=true", 201, {
+            parse_status: "parsed", syslog: { message: "%SYS-5-CONFIG_I: Configured" },
+        });
+        const result = await expectStatus("admin", "GET", `/${indexed._index}/_doc/${indexed._id}`, 200);
+        assert.equal(result._source.log_profile, "cisco");
+        assert.equal(result._source.cisco.mnemonic, "CONFIG_I");
+        await expectStatus("admin", "DELETE", "/atls-logs-qualification-000001,atls-logs-qualification-000002", 200);
     });
     if (preparedSearch) {
         test("generated password credentials authenticate without a client certificate", { timeout: 30000 }, async () => {
@@ -158,15 +203,20 @@ if (process.env.PHASE === "lifecycle") {
         await expectStatus("admin", "POST", "/atls-logs-write/_refresh", 200);
         const result = await expectStatus("analyst", "GET", "/atls-logs-write/_search", 200);
         const copies = process.env.PHASE === "verify-replay" ? 2 : 1;
-        assert.equal(result.hits.total.value, 2 * copies);
+        assert.equal(result.hits.total.value, 4 * copies);
         const events = result.hits.hits.map(hit => hit._source);
-        const parsed = events.find(event => event.parse_status === "parsed");
+        const parsed = events.find(event => event.syslog?.appname === "su");
         const unparsed = events.find(event => event.parse_status === "unparsed");
         assert.equal(parsed.original_payload_base64, Buffer.from(payload).toString("base64"));
         assert.equal(parsed.syslog.message, "login failed");
+        assert.equal(parsed.log_profile, "unix_service");
         assert.equal(unparsed.original_payload_base64, "aW52YWxpZDr/");
-        assert.equal(events.filter(event => event.parse_status === "parsed").length, copies);
+        assert.equal(events.filter(event => event.parse_status === "parsed").length, 3 * copies);
         assert.equal(events.filter(event => event.parse_status === "unparsed").length, copies);
+        assert.equal(events.filter(event => event.log_profile === "cisco" &&
+            event.cisco.facility === "SYS" && event.cisco.mnemonic === "CONFIG_I").length, copies);
+        assert.equal(events.filter(event => event.log_profile === "cisco" &&
+            event.cisco.facility === "ASA" && event.cisco.mnemonic === "302013").length, copies);
         assert.ok(result.hits.hits.every(hit =>
             /^[0-9a-f-]{36}$/.test(hit._id) && hit._source.received_at &&
             hit._source.event_id === hit._id));

@@ -531,15 +531,37 @@ for `searchadmin` (full search-cluster access) and `searchanalyst` (read-only
 `atls-logs-*`). These are **not** Cockpit/host accounts or passwords.
 `searchadmin` can also create Dashboards saved objects in the global and its
 private tenant; `searchanalyst` remains read-only.
+Use 15 to 128 characters without control characters and save them in a password
+manager. Acknowledge the configuration-only operation before submitting.
+The form clears password fields after success or failure.
+
 New Dashboards installations create the shared `atls-logs-*` index pattern
 with `received_at` as its time field and use it as the default when no default
 is already configured. Existing operator-selected defaults are preserved.
 This applies when Dashboards is installed; existing appliances are not changed.
 Installation uses a temporary bootstrap identity and removes it afterward;
 an interrupted installation or cleanup failure requires recovery inspection.
-Use 15 to 128 characters without control characters and save them in a password
-manager. Acknowledge the configuration-only operation before submitting.
-The form clears password fields after success or failure.
+New search installations classify parsed records using an OpenSearch ingest
+pipeline. Cisco-style `%FACILITY-SEVERITY-MNEMONIC:` codes (including codes
+parsed as the syslog app name) are indexed in `cisco.facility`,
+`cisco.severity`, and `cisco.mnemonic`; `log_profile` is `cisco`. This is a
+message-format match, not proof of device identity. Known Unix service names
+such as `sshd`, `sudo`, and `systemd` are labeled `unix_service`; that label
+does not prove the sender runs Linux. Other parsed records are labeled `other`
+and malformed syslog is labeled `unparsed`. The original payload remains in
+`original_payload_base64`; enrichment does not alter the local archive, and
+replay through the prepared pipeline re-applies it.
+
+On new installations with this pipeline, Dashboards also creates the shared
+**ATLS log overview** dashboard and starter searches for Cisco events and
+severity 0-3, Unix services, authentication-related services, other parsed
+syslog, and unparsed syslog. The authentication view identifies service logs,
+not confirmed authentication successes or failures. Existing saved objects
+with the same IDs are not overwritten. Use the `received_at` time picker;
+`syslog.timestamp` is sender-reported (or inferred for RFC 3164) and can be
+affected by clock, year, or timezone configuration. Classifications are based
+on synthetic examples and should be validated against each customer's devices.
+Existing appliances and previously prepared search bundles are not migrated.
 
 A successfully prepared data disk intentionally fails the empty-disk picker:
 it now contains ATLS filesystems. Use **Check prepared storage** to verify it

@@ -74,6 +74,23 @@ class DashboardsSecurityTests(unittest.TestCase):
             atls_dashboards.provision_default_pattern(api)
         self.assertFalse(any(call.args[0] == "POST" for call in api.call_args_list))
 
+    def test_log_views_preserve_existing_objects_and_reference_the_selected_pattern(self) -> None:
+        api = mock.Mock(side_effect=[
+            {"total": 1, "saved_objects": [{"id": "atls-cisco-events"}]},
+            {"total": 0, "saved_objects": []},
+            {}, {}, {}, {}, {}, {},
+        ])
+        atls_dashboards.provision_log_views(api, "operator-pattern")
+        self.assertFalse(any(call.args[1] == "/api/saved_objects/search/atls-cisco-events"
+                             for call in api.call_args_list))
+        searches = [call.args[2] for call in api.call_args_list
+                    if call.args[0] == "POST" and call.args[1].startswith("/api/saved_objects/search/")]
+        self.assertEqual(len(searches), 5)
+        self.assertTrue(all(item["references"][0]["id"] == "operator-pattern" for item in searches))
+        dashboard = next(call.args[2] for call in api.call_args_list
+                         if call.args[1] == "/api/saved_objects/dashboard/atls-log-overview")
+        self.assertEqual(len(dashboard["references"]), 6)
+
     def test_bootstrap_failure_removes_temporary_security_resources(self) -> None:
         def security_api(method, resource, body):
             if method == "GET":
@@ -528,6 +545,7 @@ class DashboardsSecurityTests(unittest.TestCase):
                 "certificate", "private-key", {"fingerprint": "fingerprint", "expires_at": "2030-01-01T00:00:00+00:00"},
             )))
             stack.enter_context(mock.patch.object(atls_setup, "wait_dashboards"))
+            stack.enter_context(mock.patch.object(atls_setup, "search_status", return_value={"enrichment_prepared": True}))
             stack.enter_context(mock.patch.object(atls_dashboards, "bootstrap_default"))
             stack.enter_context(mock.patch.object(atls_setup, "firewall_port_query", return_value=True))
             stack.enter_context(mock.patch.object(atls_dashboards, "check_security"))

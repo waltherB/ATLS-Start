@@ -3,7 +3,8 @@
   "template": {
     "settings": {
       "number_of_shards": 1,
-      "number_of_replicas": 0
+      "number_of_replicas": 0,
+      "index.default_pipeline": "atls-log-enrichment-v1"
     },
     "mappings": {
       "dynamic": "strict",
@@ -14,6 +15,14 @@
         "transport": { "type": "keyword" },
         "original_payload_base64": { "type": "binary" },
         "parse_status": { "type": "keyword" },
+        "log_profile": { "type": "keyword" },
+        "cisco": {
+          "properties": {
+            "facility": { "type": "keyword" },
+            "severity": { "type": "keyword" },
+            "mnemonic": { "type": "keyword" }
+          }
+        },
         "syslog": {
           "properties": {
             "message": { "type": "text" },

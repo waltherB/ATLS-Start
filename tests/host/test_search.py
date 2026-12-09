@@ -100,6 +100,8 @@ class SearchTests(unittest.TestCase):
             search.verify_bundle(directory, manifest, run)
             legacy = {key: value for key, value in manifest.items() if key in search.LEGACY_FILES}
             search.verify_bundle(directory, legacy, run, legacy=True)
+            retention = {key: value for key, value in manifest.items() if key in search.RETENTION_FILES}
+            search.verify_bundle(directory, retention, run, retention_only=True)
             with self.assertRaisesRegex(ValueError, "manifest"):
                 search.verify_bundle(directory, legacy, run)
             path = directory / "tls" / "node.key"
@@ -113,6 +115,27 @@ class SearchTests(unittest.TestCase):
             path.unlink()
             with self.assertRaises(OSError):
                 search.verify_bundle(directory, manifest, run)
+
+    def test_search_status_keeps_retention_only_bundles_compatible(self) -> None:
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            root = Path(work)
+            state = root / "search.json"
+            stack.enter_context(mock.patch.object(setup, "SEARCH_STATE", state))
+            stack.enter_context(mock.patch.object(setup, "RUNTIME_STATE", root / "runtime.json"))
+            stack.enter_context(mock.patch.object(setup, "storage_status", return_value={"ready": True, "configuration": {}}))
+            stack.enter_context(mock.patch.object(setup, "configuration", return_value={"retention_days": 7}))
+            stack.enter_context(mock.patch.object(setup, "retention_bytes", return_value=0))
+            stack.enter_context(mock.patch.object(setup, "budgets", return_value={"search": 1}))
+            verify = stack.enter_context(mock.patch.object(search, "verify_bundle"))
+            for version in (2, 3):
+                state.write_text(json.dumps({
+                    "schema_version": version, "phase": "prepared", "files": {},
+                    "ca_fingerprint_sha256": "test", "retention_days": 7,
+                }))
+                status = setup.search_status()
+                self.assertTrue(status["retention_prepared"])
+                self.assertEqual(status["enrichment_prepared"], version == 3)
+                self.assertEqual(verify.call_args.kwargs["retention_only"], version == 2)
 
     def test_retention_uses_rollover_age_and_rejects_invalid_durations(self) -> None:
         for days in (1, 7, 3650):

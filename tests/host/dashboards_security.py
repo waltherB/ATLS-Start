@@ -19,9 +19,9 @@ def api(method: str, resource: str, body: object) -> object:
 
 if os.environ.get("ATLS_DASHBOARDS_BOOTSTRAP") == "yes":
     atls_dashboards.bootstrap_default(api, "127.0.0.1", "localhost",
-                                      str(root / "dashboards/dashboard.crt"))
+                                      str(root / "dashboards/dashboard.crt"), log_views=True)
     atls_dashboards.bootstrap_default(api, "127.0.0.1", "localhost",
-                                      str(root / "dashboards/dashboard.crt"))
+                                      str(root / "dashboards/dashboard.crt"), log_views=True)
     mapping = api("GET", "_plugins/_security/api/rolesmapping/kibana_user", None)
     if mapping["kibana_user"]["users"] != ["searchadmin", "searchanalyst"]:
         raise AssertionError("Dashboards user mapping was not restored")

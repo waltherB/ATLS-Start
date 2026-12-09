@@ -88,6 +88,15 @@ class ArchiveTests(unittest.TestCase):
         self.assertNotIn("timestamp", written[0])
         self.assertEqual(base64.b64decode(written[0]["original_payload_base64"]), b"bad syslog")
 
+    def test_replay_uses_the_prepared_enrichment_pipeline(self) -> None:
+        api = mock.Mock(side_effect=[{"acknowledged": True}, {"result": "created"}, {"result": "created"}])
+        index = "atls-replay-" + "a" * 32
+        archive.replay_batch(self.batch(), index, {"template": {
+            "mappings": {}, "settings": {"index.default_pipeline": "atls-log-enrichment-v1"},
+        }}, api)
+        self.assertEqual(api.call_args_list[0].args[2]["settings"]["index.default_pipeline"],
+                         "atls-log-enrichment-v1")
+
     def test_replay_rejects_corruption_invalid_input_and_duplicates_before_creating_index(self) -> None:
         content = json.loads(gzip.decompress(self.batch()))
         invalid = [self.batch()[:-1], gzip.compress(b'{"not":"a batch"}'),
@@ -241,7 +250,7 @@ class ArchiveTests(unittest.TestCase):
             client = mock.Mock()
             client.get_object.return_value = {"ContentLength": len(payload), "Body": io.BytesIO(payload)}
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_PRIVATE", private))
-            stack.enter_context(mock.patch.object(setup, "SEARCH_ASSETS", root))
+            stack.enter_context(mock.patch.object(setup, "SEARCH", root))
             stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
             stack.enter_context(mock.patch.object(setup, "archive_status", return_value={
                 "enabled": True, "service": "active", "appliance_id": identity,

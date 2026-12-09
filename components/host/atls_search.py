@@ -20,7 +20,8 @@ LEGACY_FILES = (
     *(f"tls/{name}.{suffix}" for name in ("ca", "node", "admin", "vector") for suffix in ("crt", "key")),
     *(f"security/{name}.yml" for name in SECURITY_FILES),
 )
-FILES = (*LEGACY_FILES, "retention-policy.json", "bootstrap-index.json")
+RETENTION_FILES = (*LEGACY_FILES, "retention-policy.json", "bootstrap-index.json")
+FILES = (*RETENTION_FILES, "log-enrichment-pipeline.json")
 
 
 def api(directory: Path, method: str, resource: str, body: object = None) -> object:
@@ -192,6 +193,7 @@ plugins.security.audit.type: internal_opensearch
     template = json.loads((assets / "log-template.json").read_text())
     template["template"]["settings"]["plugins.index_state_management.rollover_alias"] = "atls-logs-write"
     write_file(directory / "log-template.json", json.dumps(template, indent=2) + "\n")
+    write_file(directory / "log-enrichment-pipeline.json", (assets / "log-enrichment-pipeline.json").read_text())
     write_file(directory / "retention-policy.json", json.dumps(policy, indent=2) + "\n")
     write_file(directory / "bootstrap-index.json", json.dumps({
         "aliases": {"atls-logs-write": {"is_write_index": True}},
@@ -211,8 +213,8 @@ plugins.security.audit.type: internal_opensearch
 
 
 def verify_bundle(directory: Path, manifest: dict[str, object], run: Callable[[list[str]], str],
-                  *, legacy: bool = False) -> None:
-    expected = LEGACY_FILES if legacy else FILES
+                  *, legacy: bool = False, retention_only: bool = False) -> None:
+    expected = LEGACY_FILES if legacy else RETENTION_FILES if retention_only else FILES
     if set(manifest) != set(expected):
         raise ValueError("Search configuration manifest is incomplete or unsupported")
     for path in (directory, directory / "tls", directory / "security"):

@@ -1,0 +1,63 @@
+{
+  "description": "Classify common Cisco message codes and Unix service logs without changing the raw envelope",
+  "processors": [
+    {
+      "grok": {
+        "field": "syslog.appname",
+        "if": "ctx.parse_status == 'parsed' && ctx.cisco == null && ctx.syslog != null && ctx.syslog.appname != null",
+        "patterns": [
+          "^%%{CISCO_FACILITY:cisco.facility}-%{CISCO_SEVERITY:cisco.severity}-%{CISCO_MNEMONIC:cisco.mnemonic}$",
+          "[\\s\\S]*"
+        ],
+        "pattern_definitions": {
+          "CISCO_FACILITY": "[A-Z][A-Z0-9_]*",
+          "CISCO_SEVERITY": "[0-7]",
+          "CISCO_MNEMONIC": "[A-Z0-9_]+"
+        }
+      }
+    },
+    {
+      "set": {
+        "field": "log_profile",
+        "value": "unparsed",
+        "if": "ctx.parse_status == 'unparsed'"
+      }
+    },
+    {
+      "set": {
+        "field": "log_profile",
+        "value": "other",
+        "if": "ctx.parse_status == 'parsed'"
+      }
+    },
+    {
+      "grok": {
+        "field": "syslog.message",
+        "if": "ctx.parse_status == 'parsed' && ctx.cisco == null && ctx.syslog != null && ctx.syslog.message != null",
+        "patterns": [
+          "[\\s\\S]*?(?:^|\\s)%%{CISCO_FACILITY:cisco.facility}-%{CISCO_SEVERITY:cisco.severity}-%{CISCO_MNEMONIC:cisco.mnemonic}:",
+          "[\\s\\S]*"
+        ],
+        "pattern_definitions": {
+          "CISCO_FACILITY": "[A-Z][A-Z0-9_]*",
+          "CISCO_SEVERITY": "[0-7]",
+          "CISCO_MNEMONIC": "[A-Z0-9_]+"
+        }
+      }
+    },
+    {
+      "set": {
+        "field": "log_profile",
+        "value": "cisco",
+        "if": "ctx.cisco != null && ctx.cisco.facility != null"
+      }
+    },
+    {
+      "set": {
+        "field": "log_profile",
+        "value": "unix_service",
+        "if": "ctx.log_profile == 'other' && ctx.syslog != null && ctx.syslog.appname != null && ['sshd', 'sudo', 'su', 'login', 'systemd', 'kernel', 'cron', 'crond', 'rsyslogd', 'auditd'].contains(ctx.syslog.appname)"
+      }
+    }
+  ]
+}

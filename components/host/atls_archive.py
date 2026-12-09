@@ -255,8 +255,12 @@ def replay_batch(compressed: bytes, index: str, index_template: Mapping[str, obj
     if not isinstance(template, Mapping) or not isinstance(template.get("mappings"), Mapping):
         raise ArchiveError("Replay index mappings are unavailable")
     try:
+        settings: dict[str, object] = {"number_of_shards": 1, "number_of_replicas": 0}
+        template_settings = template.get("settings")
+        if isinstance(template_settings, Mapping) and "index.default_pipeline" in template_settings:
+            settings["index.default_pipeline"] = template_settings["index.default_pipeline"]
         created = api("PUT", index, {
-            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "settings": settings,
             "mappings": template["mappings"],
         })
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:

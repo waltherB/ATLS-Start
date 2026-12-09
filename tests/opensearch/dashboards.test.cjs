@@ -82,6 +82,21 @@ if (process.env.PHASE === "ready") {
             assert.equal(JSON.parse(pattern.body).attributes.timeFieldName, "received_at");
             const fields = JSON.parse(JSON.parse(pattern.body).attributes.fields);
             assert.ok(fields.some(field => field.name === "received_at" && field.type === "date"));
+            assert.ok(fields.some(field => field.name === "log_profile"));
+            assert.ok(fields.some(field => field.name === "cisco.mnemonic"));
+            const dashboard = await expectStatus(5601, "/api/saved_objects/dashboard/atls-log-overview", 200,
+                { cookie });
+            const overview = JSON.parse(dashboard.body);
+            assert.equal(overview.attributes.title, "ATLS log overview");
+            assert.equal(JSON.parse(overview.attributes.panelsJSON).length, 6);
+            for (const id of ["atls-cisco-events", "atls-cisco-severe", "atls-unix-services",
+                "atls-auth-services", "atls-other-syslog", "atls-unparsed"]) {
+                const search = await expectStatus(5601, `/api/saved_objects/search/${id}`, 200, { cookie });
+                const saved = JSON.parse(search.body);
+                assert.ok(saved.references.some(ref => ref.type === "index-pattern" && ref.id === "atls-logs-default"));
+                assert.equal(JSON.parse(saved.attributes.kibanaSavedObjectMeta.searchSourceJSON).query.language, "kuery");
+                assert.ok(overview.references.some(ref => ref.type === "search" && ref.id === id));
+            }
             if (role === "analyst") {
                 const result = await expectStatus(5601,
                     "/api/console/proxy?path=atls-logs-write%2F_search&method=GET", 200,

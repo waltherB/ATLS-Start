@@ -123,7 +123,7 @@ def provision_security(api: Api, password: str) -> None:
             raise ValueError(f"Unexpected Dashboards security mapping: {role}")
 
 
-def provision_default_pattern(api: Api) -> None:
+def provision_default_pattern(api: Api) -> str:
     settings = api("GET", "/api/opensearch-dashboards/settings", None)
     if not isinstance(settings, dict) or not isinstance(settings.get("settings"), dict):
         raise ValueError("Cannot read Dashboards settings")
@@ -163,16 +163,85 @@ def provision_default_pattern(api: Api) -> None:
                            "fields": json.dumps(field_result["fields"])},
         })
     if default.get("userValue"):
-        return
+        return pattern_id
     api("POST", "/api/opensearch-dashboards/settings", {"changes": {"defaultIndex": pattern_id}})
     verified = api("GET", "/api/opensearch-dashboards/settings", None)
     if (not isinstance(verified, dict) or not isinstance(verified.get("settings"), dict) or
             not isinstance(verified["settings"].get("defaultIndex"), dict) or
             verified["settings"]["defaultIndex"].get("userValue") != pattern_id):
         raise ValueError("Cannot verify the default Dashboards index pattern")
+    return pattern_id
 
 
-def bootstrap_default(api: Api, address: str, hostname: str, certificate: str) -> None:
+def provision_log_views(api: Api, pattern_id: str) -> None:
+    searches = (
+        ("atls-cisco-events", "ATLS Cisco events", 'log_profile: "cisco"',
+         ["received_at", "syslog.hostname", "cisco.facility", "cisco.severity", "cisco.mnemonic", "syslog.message"]),
+        ("atls-cisco-severe", "ATLS Cisco severity 0-3",
+         'log_profile: "cisco" and (cisco.severity: "0" or cisco.severity: "1" or '
+         'cisco.severity: "2" or cisco.severity: "3")',
+         ["received_at", "syslog.hostname", "cisco.severity", "cisco.facility", "cisco.mnemonic", "syslog.message"]),
+        ("atls-unix-services", "ATLS Unix service events", 'log_profile: "unix_service"',
+         ["received_at", "syslog.hostname", "syslog.appname", "syslog.severity", "syslog.message"]),
+        ("atls-auth-services", "ATLS authentication-related services",
+         'log_profile: "unix_service" and (syslog.appname: "sshd" or syslog.appname: "sudo" or '
+         'syslog.appname: "su" or syslog.appname: "login")',
+         ["received_at", "syslog.hostname", "syslog.appname", "syslog.message"]),
+        ("atls-other-syslog", "ATLS other parsed syslog", 'log_profile: "other"',
+         ["received_at", "syslog.hostname", "syslog.appname", "syslog.message"]),
+        ("atls-unparsed", "ATLS unparsed syslog", 'parse_status: "unparsed"',
+         ["received_at", "source_address", "transport", "original_payload_base64"]),
+    )
+    existing: dict[str, set[str]] = {}
+    for kind in ("search", "dashboard"):
+        result = api("GET", f"/api/saved_objects/_find?type={kind}&per_page=100", None)
+        if (not isinstance(result, dict) or not isinstance(result.get("saved_objects"), list) or
+                type(result.get("total")) is not int or result["total"] > len(result["saved_objects"])):
+            raise ValueError(f"Cannot safely list Dashboards {kind} objects")
+        ids = set()
+        for item in result["saved_objects"]:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                raise ValueError(f"Invalid Dashboards {kind} object")
+            ids.add(item["id"])
+        existing[kind] = ids
+    reference_name = "kibanaSavedObjectMeta.searchSourceJSON.index"
+    for identity, title, query, columns in searches:
+        if identity in existing["search"]:
+            continue
+        api("POST", f"/api/saved_objects/search/{identity}", {
+            "attributes": {
+                "title": title, "description": "ATLS starter search", "columns": columns,
+                "sort": [["received_at", "desc"]],
+                "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({
+                    "indexRefName": reference_name, "query": {"query": query, "language": "kuery"}, "filter": [],
+                })},
+            },
+            "references": [{"name": reference_name, "type": "index-pattern", "id": pattern_id}],
+        })
+    dashboard_id = "atls-log-overview"
+    if dashboard_id not in existing["dashboard"]:
+        panels = [{
+            "version": "3.9.0", "type": "search", "panelIndex": str(index),
+            "panelRefName": f"panel_{index}", "embeddableConfig": {},
+            "gridData": {"x": (index % 2) * 24, "y": (index // 2) * 15,
+                         "w": 24, "h": 15, "i": str(index)},
+        } for index in range(len(searches))]
+        api("POST", f"/api/saved_objects/dashboard/{dashboard_id}", {
+            "attributes": {
+                "title": "ATLS log overview", "description": "Starter Cisco and Unix log views",
+                "panelsJSON": json.dumps(panels),
+                "optionsJSON": json.dumps({"useMargins": True, "hidePanelTitles": False}),
+                "version": 1, "timeRestore": False,
+                "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({
+                    "query": {"query": "", "language": "kuery"}, "filter": [],
+                })},
+            },
+            "references": [{"name": f"panel_{index}", "type": "search", "id": search[0]}
+                           for index, search in enumerate(searches)],
+        })
+
+
+def bootstrap_default(api: Api, address: str, hostname: str, certificate: str, *, log_views: bool = False) -> None:
     resources = (BOOTSTRAP_ROLE, BOOTSTRAP_MAPPING, BOOTSTRAP_USER)
     for resource in resources:
         require_absent(api, resource)
@@ -246,7 +315,9 @@ def bootstrap_default(api: Api, address: str, hostname: str, certificate: str) -
         if (not isinstance(identity, dict) or not isinstance(identity.get("roles"), list) or
                 BOOTSTRAP_NAME not in identity["roles"] or "kibana_user" not in identity["roles"]):
             raise ValueError("Dashboards bootstrap roles are not active")
-        provision_default_pattern(dashboard_api)
+        pattern_id = provision_default_pattern(dashboard_api)
+        if log_views:
+            provision_log_views(dashboard_api, pattern_id)
     finally:
         for resource in reversed(resources):
             try:
