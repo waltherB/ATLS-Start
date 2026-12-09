@@ -114,6 +114,14 @@ test("keeps installation disabled while appliance qualification is required", as
   assert.match(app.get("service-status").textContent, /unavailable until appliance qualification/);
 });
 
+test("warns when an explicitly enabled unqualified test build allows installation", async () => {
+  const app = fixture();
+  app.service({ enabled: false, phase: "unconfigured", installation_available: true, test_mode: true });
+  await app.get("service-refresh").click();
+  assert.equal(app.get("install-fields").disabled, false);
+  assert.match(app.get("service-status").textContent, /UNQUALIFIED TEST MODE: disposable test data only/);
+});
+
 test("clears stale batch selection when service status refresh fails", async () => {
   const app = fixture();
   app.service({ enabled: true, phase: "ready", service: "active", retention_days: 30, usage_percent: 5 });

@@ -38,6 +38,10 @@
     select.append(option);
   }
 
+  function minimumRawDiskGb(bytes) {
+    return `${(Math.ceil(bytes / 10_000_000) / 100).toFixed(2)} GB`;
+  }
+
   function listenerFields() {
     const enabled = element("tcp514").checked || element("udp514").checked;
     element("ingest-address").disabled = !enabled;
@@ -56,8 +60,10 @@
       const previousProfile = profile.value;
       profile.replaceChildren();
       for (const [name, limits] of Object.entries(inventory.profiles)) {
+        const minimum = Number.isSafeInteger(limits.minimum_raw_disk_bytes) ?
+          `, minimum raw disk ${minimumRawDiskGb(limits.minimum_raw_disk_bytes)}` : "";
         addOption(profile, name,
-          `${name}: ${limits.cpu_count} vCPUs, ${limits.memory_gib} GiB RAM`);
+          `${name}: ${limits.cpu_count} vCPUs, ${limits.memory_gib} GiB RAM${minimum}`);
       }
       profile.value = Object.hasOwn(inventory.profiles, previousProfile) ? previousProfile : "small";
       if (!element("retention").value)
@@ -110,7 +116,7 @@
       ["Disk kernel identity", plan.selected_disk ?
         `${plan.selected_disk.major_minor}, generation ${plan.selected_disk.diskseq}` : "Unavailable"],
       ["Search retention target", `${config.retention_days} days`],
-      ["Minimum raw disk (includes formatting overhead)", `${(plan.required_disk_bytes / 1e9).toFixed(2)} GB`],
+      ["Minimum raw disk (rounded up; includes formatting overhead)", minimumRawDiskGb(plan.required_disk_bytes)],
       ["Plain TCP 514", config.tcp514 ? "Proposed; not enabled" : "Disabled"],
       ["Plain UDP 514", config.udp514 ? "Proposed, best effort; not enabled" : "Disabled"]
     ];

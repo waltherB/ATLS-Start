@@ -107,6 +107,15 @@ run() {
 run container
 grep -q 'registry.redhat.io/rhel10/rhel-bootc@sha256:fb2022' "$tmp/calls"
 grep -q 'localhost/atls-simple-foundation:dev-arm64' "$tmp/calls"
+grep -q -- '--build-arg ATLS_ENABLE_UNQUALIFIED_ARCHIVE=0' "$tmp/calls"
+
+: > "$tmp/calls"
+ATLS_ENABLE_UNQUALIFIED_ARCHIVE=1 run container
+grep -q -- '--build-arg ATLS_ENABLE_UNQUALIFIED_ARCHIVE=1' "$tmp/calls"
+if ATLS_ENABLE_UNQUALIFIED_ARCHIVE=2 run container; then
+    echo "Expected invalid archive test mode to be rejected" >&2
+    exit 1
+fi
 
 : > "$tmp/calls"
 run qcow2

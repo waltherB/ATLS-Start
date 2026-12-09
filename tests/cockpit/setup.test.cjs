@@ -28,7 +28,20 @@ function fixture({ eligible = false } = {}) {
   const get = id => elements.get(`setup-${id}`);
   const inventory = {
     cpu_count: 4, memory_bytes: 16 * 2 ** 30, os_free_bytes: 40 * 2 ** 30,
-    profiles: { small: { cpu_count: 4, memory_gib: 16, retention_days: 7 } },
+    profiles: {
+      small: {
+        cpu_count: 4, memory_gib: 16, retention_days: 7,
+        minimum_raw_disk_bytes: 1021299547136
+      },
+      medium: {
+        cpu_count: 8, memory_gib: 32, retention_days: 14,
+        minimum_raw_disk_bytes: 6104300195840
+      },
+      large: {
+        cpu_count: 16, memory_gib: 64, retention_days: 14,
+        minimum_raw_disk_bytes: 24404299104256
+      }
+    },
     disks: [
       { path: "/dev/vda", size_bytes: 80e9, serial: "", blockers: ["Contains OS partitions"] },
       { path: "/dev/vdb", size_bytes: 1e12, serial: "data-disk", blockers: [] }
@@ -89,6 +102,12 @@ test("previews only a deliberately selected disk and displays blockers without i
   const app = fixture();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(app.get("disk").value, "");
+  for (const [profile, size] of [
+    ["small", "1021.30"], ["medium", "6104.31"], ["large", "24404.30"]
+  ]) {
+    const option = app.get("profile").children.find(item => item.value === profile);
+    assert.match(option.textContent, new RegExp(`minimum raw disk ${size} GB`));
+  }
   const choices = app.get("disk").children;
   assert.equal(choices.find(option => option.value === "/dev/vda").disabled, true);
   assert.equal(choices.find(option => option.value === "/dev/vdb").disabled, false);

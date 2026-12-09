@@ -71,6 +71,7 @@ ARCHIVE_IMAGE = atls_platform.IMAGE_IDS[atls_platform.architecture()]["rustfs"]
 ARCHIVE_BUCKET = "atls-operational"
 ARCHIVE_ENDPOINT = "https://127.0.0.1:9000"
 ARCHIVE_INSTALLATION_QUALIFIED = False
+ARCHIVE_INSTALLATION_TEST_MODE = Path("/usr/share/atls/archive-test-mode").is_file()
 ARCHIVE_SECRETS = {
     "atls-archive-root-access": "access-key", "atls-archive-root-secret": "secret-key",
     "atls-archive-cert": "certificate.pem", "atls-archive-key": "private-key.pem",
@@ -297,14 +298,17 @@ def volume_bytes(budget: int) -> int:
     return ((required + EXTENT - 1) // EXTENT) * EXTENT
 
 
+def minimum_raw_disk_bytes(profile: Profile) -> int:
+    return (volume_bytes(profile.search_gb * GB) + volume_bytes(profile.buffer_gb * GB) +
+            volume_bytes(profile.archive_gb * GB) + profile.reserve_gb * GB + GIB)
+
+
 def retention_bytes(config: Configuration) -> int:
     return PROFILES[config["profile"]].raw_gb_day * GB * (config["retention_days"] + 1) * 2
 
 
 def required_disk_bytes(config: Configuration) -> int:
-    pools = budgets(config)
-    return (volume_bytes(pools["search"]) + volume_bytes(pools["buffers"]) +
-            volume_bytes(pools["future_archive"]) + pools["headroom"] + GIB)
+    return minimum_raw_disk_bytes(PROFILES[config["profile"]])
 
 
 def appliance() -> bool:
@@ -982,27 +986,31 @@ def archive_credentials() -> tuple[str, str, str]:
 
 
 def archive_status() -> dict[str, object]:
+    test_mode = ARCHIVE_INSTALLATION_TEST_MODE and not ARCHIVE_INSTALLATION_QUALIFIED
     record = archive_service_record()
     if record is None:
         if ARCHIVE_PRIVATE.exists() or ARCHIVE_PRIVATE.is_symlink() or ARCHIVE_VECTOR_OVERRIDE.exists():
             return {"enabled": False, "phase": "orphaned", "recovery_required": True}
         if not appliance():
-            return {"enabled": False, "phase": "unconfigured", "installation_available": False}
-        if not ARCHIVE_INSTALLATION_QUALIFIED:
             return {"enabled": False, "phase": "unconfigured", "installation_available": False,
-                    "qualification_required": True}
+                    "test_mode": test_mode}
+        if not ARCHIVE_INSTALLATION_QUALIFIED and not ARCHIVE_INSTALLATION_TEST_MODE:
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False,
+                    "qualification_required": True, "test_mode": False}
         storage = archive_storage_status()
         if not storage.get("ready"):
-            return {"enabled": False, "phase": "unconfigured", "installation_available": False}
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False,
+                    "test_mode": test_mode}
         runtime = runtime_status()
         config = runtime.get("configuration")
         available = (runtime.get("enabled") is True and runtime.get("phase") == "ready" and
                      isinstance(config, dict) and bool(listener_protocols(configuration(config))) and
                      mapping(runtime.get("services"), "Runtime services").get("vector") == "active")
-        return {"enabled": False, "phase": "unconfigured", "installation_available": available}
+        return {"enabled": False, "phase": "unconfigured", "installation_available": available,
+                "test_mode": test_mode}
     if record.get("phase") != "ready":
         return {"enabled": False, "phase": record.get("phase"), "step": record.get("step"),
-                "error": record.get("error"), "recovery_required": True}
+                "error": record.get("error"), "recovery_required": True, "test_mode": test_mode}
     config = runtime_configuration(runtime_record())
     retention = record.get("retention_days")
     identity = record.get("appliance_id")
@@ -1025,7 +1033,7 @@ def archive_status() -> dict[str, object]:
             raise SetupError("Archive bucket lifecycle has drifted")
     return {"enabled": True, "phase": "ready", "service": service,
             "retention_days": retention, "appliance_id": identity,
-            "usage_percent": usage_percent(config)["archive"]}
+            "usage_percent": usage_percent(config)["archive"], "test_mode": test_mode}
 
 
 def install_archive(value: object) -> dict[str, object]:
@@ -1037,7 +1045,7 @@ def install_archive(value: object) -> dict[str, object]:
     retention = request["retention_days"]
     if type(retention) is not int or not 1 <= retention <= 30:
         raise SetupError("Archive retention must be between 1 and 30 days")
-    if not ARCHIVE_INSTALLATION_QUALIFIED:
+    if not ARCHIVE_INSTALLATION_QUALIFIED and not ARCHIVE_INSTALLATION_TEST_MODE:
         raise SetupError("Local archive installation is unavailable until appliance qualification is complete")
     lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -2368,7 +2376,16 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def main() -> int:
     try:
         if sys.argv[1:] == ["inventory"]:
-            response = {**inventory(), "profiles": {key: asdict(value) for key, value in PROFILES.items()}}
+            response = {
+                **inventory(),
+                "profiles": {
+                    key: {
+                        **asdict(value),
+                        "minimum_raw_disk_bytes": minimum_raw_disk_bytes(value),
+                    }
+                    for key, value in PROFILES.items()
+                },
+            }
         elif sys.argv[1:] in (["preview"], ["prepare-storage"], ["prepare-search"], ["activate-runtime"],
                               ["install-dashboards"], ["replace-certificate"], ["renew-certificate"],
                               ["register-cockpit-certificate"], ["prepare-forensic"],

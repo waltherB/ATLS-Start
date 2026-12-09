@@ -71,9 +71,9 @@ if (process.env.PHASE === "ready") {
             assert.ok(login.headers["set-cookie"]?.some(cookie =>
                 /^security_authentication=[^;]+;/i.test(cookie) && /;\s*secure/i.test(cookie)),
             `Expected a secure ${role} login cookie`);
+            const cookie = login.headers["set-cookie"]
+                .find(value => /^security_authentication=[^;]+;/i.test(value)).split(";")[0];
             if (role === "analyst") {
-                const cookie = login.headers["set-cookie"]
-                    .find(value => /^security_authentication=[^;]+;/i.test(value)).split(";")[0];
                 const result = await expectStatus(5601,
                     "/api/console/proxy?path=atls-logs-write%2F_search&method=GET", 200,
                     { method: "POST", cookie });
@@ -84,6 +84,15 @@ if (process.env.PHASE === "ready") {
                 await expectStatus(5601,
                     "/api/console/proxy?path=private-sentinel%2F_search&method=GET", 403,
                     { method: "POST", cookie });
+            } else {
+                await expectStatus(5601, "/api/saved_objects/_find?type=index-pattern", 200,
+                    { method: "GET", cookie });
+                const id = "atls-searchadmin-permissions";
+                await expectStatus(5601, `/api/saved_objects/index-pattern/${id}`, 200, {
+                    method: "POST", cookie, body: { attributes: { title: "atls-logs-*" } },
+                });
+                await expectStatus(5601, `/api/saved_objects/index-pattern/${id}`, 200,
+                    { method: "DELETE", cookie });
             }
         }
     });

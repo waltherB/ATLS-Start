@@ -158,6 +158,7 @@
   function showService(result) {
     if (typeof result.enabled !== "boolean" || typeof result.phase !== "string" ||
         (result.qualification_required !== undefined && typeof result.qualification_required !== "boolean") ||
+        (result.test_mode !== undefined && typeof result.test_mode !== "boolean") ||
         (result.enabled && (result.phase !== "ready" || typeof result.service !== "string" ||
           !Number.isInteger(result.retention_days) || result.retention_days < 1 ||
           result.retention_days > 30 || !Number.isFinite(result.usage_percent) || result.usage_percent < 0)) ||
@@ -175,7 +176,8 @@
       element("replay-fields").disabled = true;
       element("batch").replaceChildren();
     }
-    element("service-status").textContent = result.enabled ?
+    const testWarning = result.test_mode ? "UNQUALIFIED TEST MODE: disposable test data only. " : "";
+    element("service-status").textContent = testWarning + (result.enabled ?
       `Archive configured; service ${result.service}; retention ${result.retention_days} days; ` +
         `storage ${result.usage_percent.toFixed(1)}% used.` :
       result.recovery_required ?
@@ -183,7 +185,7 @@
           "Do not repeat installation." :
       result.qualification_required ? "Archive installation is unavailable until appliance qualification is complete." :
         result.installation_available ? "Ready for confirmed archive installation." :
-          "Prepare archive storage and activate logging before installation.";
+          "Prepare archive storage and activate logging before installation.");
   }
 
   element("service-refresh").addEventListener("click", async () => {

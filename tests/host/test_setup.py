@@ -324,6 +324,15 @@ class SetupTests(unittest.TestCase):
             setup.disks_from_json({"blockdevices": [disk(), disk()]})
 
     def test_capacity_limits_are_checked_at_exact_boundaries(self) -> None:
+        expected_minimums = {
+            "small": 1_021_299_547_136,
+            "medium": 6_104_300_195_840,
+            "large": 24_404_299_104_256,
+        }
+        for name, profile in setup.PROFILES.items():
+            with self.subTest(profile=name):
+                self.assertEqual(setup.minimum_raw_disk_bytes(profile), expected_minimums[name])
+
         config = setup.configuration(request())
         with mock.patch.object(setup, "run_json", return_value={"signatures": []}):
             minimum = setup.required_disk_bytes(config)

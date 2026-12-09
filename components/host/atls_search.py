@@ -142,7 +142,10 @@ def build_bundle(directory: Path, assets: Path, credentials: dict[str, str],
     write_file(security / "roles.yml", (assets / "security" / "roles.yml").read_text())
     with (security / "roles.yml").open("a") as output:
         output.write("\natls_administrator:\n  cluster_permissions: ['*']\n"
-                     "  index_permissions:\n    - index_patterns: ['*']\n      allowed_actions: ['*']\n")
+                     "  index_permissions:\n    - index_patterns: ['*']\n      allowed_actions: ['*']\n"
+                     "  tenant_permissions:\n"
+                     f"    - tenant_patterns: ['global', '{USERS['administrator']}']\n"
+                     "      allowed_actions: ['kibana_all_write']\n")
     write_security(security, "roles_mapping", "rolesmapping", {
         "atls_ingest": {"users": ["CN=atls-vector"]},
         "atls_analyst": {"users": [USERS["analyst"]]},

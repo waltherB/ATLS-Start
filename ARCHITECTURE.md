@@ -341,16 +341,20 @@ Rates are sustained raw payload volume; peak bursts, record size, parsing cost,
 query concurrency, and storage latency must be measured during qualification.
 CPU figures mean reserved vCPUs/cores, not heavily overcommitted capacity.
 
-| Profile | Raw/day target | CPU | RAM | Search retention | Dedicated usable data |
-| --- | --- | --- | --- | --- | --- |
-| Small | 10 GB | 4 | 16 GiB | 7 days | 1 TB SSD |
-| Medium | 50 GB | 8 | 32 GiB | 14 days | 6 TB SSD |
-| Large | 200 GB | 16 | 64 GiB | 14 days | 24 TB SSD/NVMe |
+| Profile | Raw/day target | CPU | RAM | Search retention | Dedicated usable data | Minimum raw disk, rounded up |
+| --- | --- | --- | --- | --- | --- | --- |
+| Small | 10 GB | 4 | 16 GiB | 7 days | 1 TB SSD | 1.1 TB |
+| Medium | 50 GB | 8 | 32 GiB | 14 days | 6 TB SSD | 6.2 TB |
+| Large | 200 GB | 16 | 64 GiB | 14 days | 24 TB SSD/NVMe | 24.5 TB |
 
 Reserve an additional 80 GiB OS disk. Initial OpenSearch heaps: 4/8/16 GiB,
 respectively, subject to workload validation. Optional Keycloak/PostgreSQL and
 S3 service memory must fit explicit reservations; reduce admitted load or enlarge
 the profile if they do not fit. Large remains single-node, not HA.
+
+Raw-disk minimums include filesystem/LVM overhead and profile headroom. The
+planner checks the exact byte requirement and the setup preview displays it;
+the table rounds up to a practical decimal-TB size.
 
 Example data budgets (decimal GB/TB, excluding the OS):
 
@@ -387,6 +391,15 @@ release maturity, ARM/AMD image manifests, licensing, resource use, and exact AP
 behavior remain release gates. If it fails, choose another maintained provider
 through a recorded decision, not a silent fallback. Ceph is not the simple
 single-node default for this appliance.
+
+Archive-storage preparation requires currently unallocated VG capacity for the
+archive filesystem plus profile headroom: 661.08 GB (small), 3,551.08 GB
+(medium), or 14,201.08 GB (large). These are free-space prerequisites, separate
+from the total raw-disk minimums in the profile table. A 1.1 TB disk does not
+guarantee the required space remains after existing allocations; the preview's
+shortfall is authoritative. The supported layout is a single PV in `atls_data`.
+An explicit development-test build may enable archive installation and ingestion
+without changing this qualification status; use disposable data only.
 
 Use a private S3 endpoint with TLS, dedicated buckets, least-privilege service
 identities, lifecycle configuration, and bounded multipart-upload cleanup.

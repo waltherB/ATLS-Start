@@ -125,6 +125,14 @@ if (process.env.PHASE === "lifecycle") {
             await expectStatus("human-admin", "DELETE", "/atls-logs-admin-check", 200);
             await expectStatus("analyst", "GET", "/atls-logs-write/_search", 200);
         });
+        test("searchadmin receives Dashboard write access only to global and private tenants", async () => {
+            const role = await expectStatus("admin", "GET",
+                "/_plugins/_security/api/roles/atls_administrator", 200);
+            assert.deepEqual(role.atls_administrator.tenant_permissions, [{
+                tenant_patterns: ["global", "searchadmin"],
+                allowed_actions: ["kibana_all_write"],
+            }]);
+        });
     }
 } else {
     test("certificate roles enforce write/read/admin separation", { timeout: 30000 }, async () => {

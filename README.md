@@ -103,6 +103,20 @@ overwrite an existing output directory, including one left by a failed build.
 Set `ATLS_OUTPUT_ROOT` to use a separate output tree. A rootless foundation build
 must be exported with `podman save` and imported with rootful `podman load`
 before rootful disk conversion; the two Podman image stores are separate.
+
+To build a disposable archive test image, explicitly opt in when building the
+foundation, then convert that same rootful image:
+
+```sh
+sudo env ATLS_ENABLE_UNQUALIFIED_ARCHIVE=1 bash scripts/build-foundation container
+sudo env ATLS_OUTPUT_ROOT="$PWD/output/archive-test-v1" bash scripts/build-foundation qcow2
+```
+
+The QCOW2 is written to
+`output/archive-test-v1/arm64-qcow2/qcow2/disk.qcow2` on an ARM64 builder.
+This image enables the unqualified archive installer and ingestion workflow for
+disposable testing only; it is not customer-ready. The normal build remains
+disabled by default, and this opt-in does not mark the feature qualified.
 Remove or move only the specific unwanted directory before retrying. ISO is an
 installer and can modify a target disk; never boot an unreviewed installer on a
 machine with important data. A successful build alone does not prove that the
@@ -321,9 +335,14 @@ operation, never an automatic consequence of previewing.
 Preliminary checks use the architecture's small/medium/large profiles, including
 dedicated usable budgets of 1/6/24 decimal TB and 4/8/16 vCPUs. Raw disks must
 additionally cover filesystem/LVM overhead, including for the future archive
-filesystem, without consuming the profile's headroom: the preview returns the
-exact `required_disk_bytes`. Previously prepared disks will need a fresh free-space
-check before any archive allocation. Configured RAM
+filesystem, without consuming the profile's headroom. Provision at least 1.1 TB
+raw for small, 6.2 TB for medium, or 24.5 TB for large; these practical decimal-TB
+sizes round up the calculated minimum. The preview reports the selected profile's
+minimum and blocks smaller disks. These total-disk minimums do not guarantee that
+the archive can be prepared later: archive preparation separately requires enough
+unallocated `atls_data` capacity for its filesystem and reserved headroom.
+Previously prepared disks will need a fresh free-space check before any archive
+allocation. Configured RAM
 is 16/32/64 GiB; the usable `MemTotal` check allows 1 GiB for kernel/firmware
 reservations. At least 20 GiB must remain free on OS `/var`. This is a preliminary
 free-space floor, not a replacement for the 80 GiB root filesystem now requested
@@ -347,7 +366,8 @@ Vector crash. A separate disposable OpenSearch test replayed a synthetic raw
 envelope into a new isolated index without attaching a write alias. These are
 component tests, not an end-to-end appliance qualification. Experimental source
 includes an installer, archive browsing and replay, but installation is disabled
-in both Cockpit and the host command until the appliance workflow is qualified.
+in regular builds. An explicitly marked test build can enable installation and
+ingestion for disposable testing only; this does not qualify the appliance.
 Lifecycle expiry, storage exhaustion, reboot and crash recovery, certificate
 rotation, replay access and appliance integration remain unqualified. The
 loopback archive certificate currently expires after 397 days and has no rotation
@@ -361,6 +381,14 @@ and reserved headroom. The preview is read-only; a separate confirmation creates
 a dedicated, quota-limited archive filesystem without installing RustFS. An
 already prepared disk may need expansion before
 archive allocation because older setup plans did not reserve filesystem overhead.
+The archive prerequisite is free VG capacity after existing allocations, not the
+disk's nominal size. Required unallocated capacity is 661.08 GB for small
+(511.08 GB archive filesystem plus 150 GB headroom), 3,551.08 GB for medium, and
+14,201.08 GB for large. In the reported 1.1 TB test deployment, only 310.89 GB
+was free, leaving a 350.19 GB shortfall. The preview's additional-space
+requirement is authoritative. The current workflow supports one PV in
+`atls_data`; adding another PV to that VG is not a supported way to meet this
+prerequisite.
 An experimental allocator and recovery journal have been exercised on an isolated
 loop-backed LVM fixture, including quota enforcement, remount, and an injected
 failure. A disposable bootc VM with SELinux enforcing also verified creation,
@@ -501,6 +529,8 @@ After storage preparation, open **Secure search preparation** and check the
 current configuration status. Enter and confirm different, unique passwords
 for `searchadmin` (full search-cluster access) and `searchanalyst` (read-only
 `atls-logs-*`). These are **not** Cockpit/host accounts or passwords.
+`searchadmin` can also create Dashboards saved objects in the global and its
+private tenant; `searchanalyst` remains read-only.
 Use 15 to 128 characters without control characters and save them in a password
 manager. Acknowledge the configuration-only operation before submitting.
 The form clears password fields after success or failure.

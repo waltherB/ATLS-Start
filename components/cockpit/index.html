@@ -32,6 +32,8 @@
           <legend>Proposed configuration</legend>
           <label for="setup-profile">Sizing profile</label>
           <select id="setup-profile" required></select>
+          <p>Each profile lists its minimum raw dedicated-disk size, including LVM and filesystem overhead.
+            The preview reports the minimum for your selected profile and blocks undersized disks.</p>
           <label for="setup-disk">Dedicated data disk (never the OS disk)</label>
           <select id="setup-disk" required></select>
           <label for="setup-retention">Search retention target in days</label>
@@ -174,6 +176,11 @@
       <h2 id="archive-heading">Local archive storage</h2>
       <p>Inspect the prepared data disk's unallocated capacity before installing a local S3 archive.
         The preview is read-only and preserves the profile's headroom.</p>
+      <p>Archive preparation requires unallocated volume-group space after existing allocations:
+        661.08 GB for small, 3,551.08 GB for medium, or 14,201.08 GB for large.
+        This is free capacity, not the disk's total size. The current setup supports one PV in
+        <code>atls_data</code>; adding another PV is unsupported. Use the preview's reported
+        shortfall to assess the prepared disk.</p>
       <p><strong>Preparing storage does not install the archive or enable ingestion.</strong></p>
       <button id="archive-storage-refresh" type="button">Check archive storage</button>
       <p id="archive-storage-status" role="status"></p>
@@ -190,7 +197,8 @@
       </div>
       <p id="archive-error" role="alert"></p>
       <h3>Local S3 archive</h3>
-      <p><strong>Installation is disabled until appliance qualification is complete.</strong></p>
+      <p><strong>Archive installation remains unqualified. Only an explicitly marked development
+        test build enables installation, for disposable test data only.</strong></p>
       <p>Installation briefly stops ingest. Archive storage is local to this appliance and is not
         an offsite backup. Retention is a target, not a capacity guarantee.</p>
       <button id="archive-service-refresh" type="button">Check archive service</button>

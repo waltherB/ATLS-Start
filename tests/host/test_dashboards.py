@@ -234,8 +234,8 @@ class DashboardsSecurityTests(unittest.TestCase):
 
         atls_dashboards.provision_security(api, "a" * 64)
         self.assertEqual(resources[atls_dashboards.USER], {"password": "a" * 64})
-        for resource, user in atls_dashboards.MAPPINGS.items():
-            self.assertEqual(resources[resource], {"users": [user]})
+        for resource, users in atls_dashboards.MAPPINGS.items():
+            self.assertEqual(resources[resource], {"users": list(users)})
         self.assertEqual(sum(method == "PUT" for method, _ in calls), 3)
 
     def test_invalid_credentials_do_not_call_the_api(self) -> None:

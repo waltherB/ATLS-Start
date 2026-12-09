@@ -9,8 +9,8 @@ from collections.abc import Callable
 Api = Callable[[str, str, object], object]
 USER = "_plugins/_security/api/internalusers/kibanaserver"
 MAPPINGS = {
-    "_plugins/_security/api/rolesmapping/kibana_server": "kibanaserver",
-    "_plugins/_security/api/rolesmapping/kibana_user": "searchanalyst",
+    "_plugins/_security/api/rolesmapping/kibana_server": ("kibanaserver",),
+    "_plugins/_security/api/rolesmapping/kibana_user": ("searchadmin", "searchanalyst"),
 }
 
 
@@ -103,12 +103,12 @@ def provision_security(api: Api, password: str) -> None:
         raise ValueError("Invalid generated Dashboards service credential")
     check_security(api)
     api("PUT", USER, {"password": password})
-    for resource, username in MAPPINGS.items():
-        api("PUT", resource, {"users": [username]})
-    for resource, username in MAPPINGS.items():
+    for resource, usernames in MAPPINGS.items():
+        api("PUT", resource, {"users": list(usernames)})
+    for resource, usernames in MAPPINGS.items():
         role = resource.rsplit("/", 1)[-1]
         result = api("GET", resource, None)
         if not isinstance(result, dict) or not isinstance(result.get(role), dict):
             raise ValueError(f"Cannot verify Dashboards security mapping: {role}")
-        if result[role].get("users") != [username]:
+        if result[role].get("users") != list(usernames):
             raise ValueError(f"Unexpected Dashboards security mapping: {role}")
