@@ -16,6 +16,98 @@ from components.host import atls_dashboards, atls_setup
 
 
 class DashboardsSecurityTests(unittest.TestCase):
+    def test_default_pattern_is_created_and_verified(self) -> None:
+        api = mock.Mock(side_effect=[
+            {"settings": {}},
+            {"total": 0, "saved_objects": []},
+            {"fields": [{"name": "received_at", "type": "date"}]},
+            {"id": "atls-logs-default"},
+            {},
+            {"settings": {"defaultIndex": {"userValue": "atls-logs-default"}}},
+        ])
+        atls_dashboards.provision_default_pattern(api)
+        api.assert_any_call("POST", "/api/saved_objects/index-pattern/atls-logs-default", {
+            "attributes": {"title": "atls-logs-*", "displayName": "ATLS Logs", "timeFieldName": "received_at",
+                           "fields": '[{"name": "received_at", "type": "date"}]'},
+        })
+        api.assert_any_call("POST", "/api/opensearch-dashboards/settings", {
+            "changes": {"defaultIndex": "atls-logs-default"},
+        })
+
+    def test_default_pattern_preserves_operator_choice_and_reuses_matching_pattern(self) -> None:
+        api = mock.Mock(side_effect=[
+            {"settings": {"defaultIndex": {"userValue": "operator-choice"}}},
+            {"total": 0, "saved_objects": []},
+            {"fields": [{"name": "received_at", "type": "date"}]},
+            {"id": "atls-logs-default"},
+        ])
+        atls_dashboards.provision_default_pattern(api)
+        api.assert_any_call("POST", "/api/saved_objects/index-pattern/atls-logs-default", {
+            "attributes": {"title": "atls-logs-*", "displayName": "ATLS Logs", "timeFieldName": "received_at",
+                           "fields": '[{"name": "received_at", "type": "date"}]'},
+        })
+        self.assertFalse(any(call.args[1] == "/api/opensearch-dashboards/settings" and call.args[0] == "POST"
+                             for call in api.call_args_list))
+
+        api = mock.Mock(side_effect=[
+            {"settings": {}},
+            {"total": 1, "saved_objects": [{"id": "existing", "attributes": {
+                "title": "atls-logs-*", "timeFieldName": "received_at",
+            }}]},
+            {},
+            {"settings": {"defaultIndex": {"userValue": "existing"}}},
+        ])
+        atls_dashboards.provision_default_pattern(api)
+        self.assertFalse(any(call.args[1].startswith("/api/saved_objects/index-pattern/")
+                             for call in api.call_args_list))
+        api.assert_any_call("POST", "/api/opensearch-dashboards/settings", {
+            "changes": {"defaultIndex": "existing"},
+        })
+
+    def test_default_pattern_requires_a_discovered_date_field(self) -> None:
+        api = mock.Mock(side_effect=[
+            {"settings": {}},
+            {"total": 0, "saved_objects": []},
+            {"fields": [{"name": "received_at", "type": "keyword"}]},
+        ])
+        with self.assertRaisesRegex(ValueError, "received_at date field"):
+            atls_dashboards.provision_default_pattern(api)
+        self.assertFalse(any(call.args[0] == "POST" for call in api.call_args_list))
+
+    def test_bootstrap_failure_removes_temporary_security_resources(self) -> None:
+        def security_api(method, resource, body):
+            if method == "GET":
+                return {"kibana_user": {"users": ["searchadmin", "searchanalyst"]}}
+            if method == "PUT" and resource == atls_dashboards.BOOTSTRAP_MAPPING:
+                raise ValueError("mapping failed")
+            return {}
+
+        api = mock.Mock(side_effect=security_api)
+        with mock.patch.object(atls_dashboards, "require_absent"), \
+                mock.patch.object(atls_dashboards.ssl, "create_default_context"):
+            with self.assertRaisesRegex(ValueError, "mapping failed"):
+                atls_dashboards.bootstrap_default(api, "127.0.0.1", "localhost", "/certificate")
+        self.assertEqual([call.args[1] for call in api.call_args_list if call.args[0] == "DELETE"], [
+            atls_dashboards.BOOTSTRAP_USER, atls_dashboards.BOOTSTRAP_MAPPING, atls_dashboards.BOOTSTRAP_ROLE,
+        ])
+
+    def test_bootstrap_login_failure_restores_user_mapping(self) -> None:
+        users = ["searchadmin", "searchanalyst"]
+        def security_api(method, resource, body):
+            if resource.endswith("/kibana_user"):
+                if method == "GET":
+                    return {"kibana_user": {"users": list(users)}}
+                users[:] = body["users"]
+            return {}
+
+        with mock.patch.object(atls_dashboards, "require_absent"), \
+                mock.patch.object(atls_dashboards.ssl, "create_default_context"), \
+                mock.patch.object(atls_dashboards.http.client.HTTPSConnection, "request",
+                                  side_effect=OSError("connection failed")):
+            with self.assertRaisesRegex(OSError, "connection failed"):
+                atls_dashboards.bootstrap_default(security_api, "127.0.0.1", "localhost", "/certificate")
+        self.assertEqual(users, ["searchadmin", "searchanalyst"])
+
     def test_management_endpoint_requires_a_single_restricted_cockpit_rule(self) -> None:
         xml = """<zone><rule family="ipv4"><source address="192.0.2.0/24"/>
         <destination address="192.0.2.10"/><port port="9090" protocol="tcp"/><accept/></rule></zone>"""
@@ -436,6 +528,7 @@ class DashboardsSecurityTests(unittest.TestCase):
                 "certificate", "private-key", {"fingerprint": "fingerprint", "expires_at": "2030-01-01T00:00:00+00:00"},
             )))
             stack.enter_context(mock.patch.object(atls_setup, "wait_dashboards"))
+            stack.enter_context(mock.patch.object(atls_dashboards, "bootstrap_default"))
             stack.enter_context(mock.patch.object(atls_setup, "firewall_port_query", return_value=True))
             stack.enter_context(mock.patch.object(atls_dashboards, "check_security"))
             stack.enter_context(mock.patch.object(atls_dashboards, "provision_security"))

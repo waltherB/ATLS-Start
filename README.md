@@ -531,6 +531,12 @@ for `searchadmin` (full search-cluster access) and `searchanalyst` (read-only
 `atls-logs-*`). These are **not** Cockpit/host accounts or passwords.
 `searchadmin` can also create Dashboards saved objects in the global and its
 private tenant; `searchanalyst` remains read-only.
+New Dashboards installations create the shared `atls-logs-*` index pattern
+with `received_at` as its time field and use it as the default when no default
+is already configured. Existing operator-selected defaults are preserved.
+This applies when Dashboards is installed; existing appliances are not changed.
+Installation uses a temporary bootstrap identity and removes it afterward;
+an interrupted installation or cleanup failure requires recovery inspection.
 Use 15 to 128 characters without control characters and save them in a password
 manager. Acknowledge the configuration-only operation before submitting.
 The form clears password fields after success or failure.

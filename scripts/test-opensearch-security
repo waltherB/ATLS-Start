@@ -294,6 +294,11 @@ if [[ $test_dashboards == yes ]]; then
         --volume "$work/dashboards/dashboard-config.json:/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml:ro" \
         "$dashboards_image")
     run_dashboards_test ready
+    run_helper --memory 256m --env ATLS_DISPOSABLE_DASHBOARDS_TEST=yes \
+        --env ATLS_DASHBOARDS_BOOTSTRAP=yes --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/component \
+        --volume "$work:/certs:rw" --volume "$project_dir/components/host:/component:ro" \
+        --volume "$project_dir/tests/host/dashboards_security.py:/test.py:ro" \
+        --entrypoint /usr/bin/python3 localhost/atls-simple-foundation:dev-arm64 /test.py
     run_dashboards_test verify
     echo "Isolated Dashboards HTTPS and role tests passed"
 fi

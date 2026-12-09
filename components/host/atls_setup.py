@@ -1981,6 +1981,7 @@ def install_dashboards(value: object) -> dict[str, object]:
             command(["/usr/bin/systemctl", "daemon-reload"])
             command(["/usr/bin/systemctl", "start", "atls-dashboards.service"], timeout=180)
             wait_dashboards(address, hostname)
+            atls_dashboards.bootstrap_default(api, address, hostname, str(DASHBOARDS_CERT))
             command(["/usr/bin/firewall-cmd", "--zone=public", "--permanent", "--add-port=5601/tcp"])
             permanent_port_added = True
             command(["/usr/bin/firewall-cmd", "--zone=public", "--add-port=5601/tcp"])

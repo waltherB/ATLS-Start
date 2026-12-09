@@ -1,6 +1,10 @@
+import http.client
 import ipaddress
 import json
 import re
+import secrets
+import socket
+import ssl
 import urllib.error
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -12,6 +16,11 @@ MAPPINGS = {
     "_plugins/_security/api/rolesmapping/kibana_server": ("kibanaserver",),
     "_plugins/_security/api/rolesmapping/kibana_user": ("searchadmin", "searchanalyst"),
 }
+BOOTSTRAP_NAME = "atls_dashboards_bootstrap"
+BOOTSTRAP_USER = f"_plugins/_security/api/internalusers/{BOOTSTRAP_NAME}"
+BOOTSTRAP_ROLE = f"_plugins/_security/api/roles/{BOOTSTRAP_NAME}"
+BOOTSTRAP_MAPPING = f"_plugins/_security/api/rolesmapping/{BOOTSTRAP_NAME}"
+DEFAULT_PATTERN_ID = "atls-logs-default"
 
 
 def management_endpoint(xml: str) -> tuple[str, str]:
@@ -112,3 +121,154 @@ def provision_security(api: Api, password: str) -> None:
             raise ValueError(f"Cannot verify Dashboards security mapping: {role}")
         if result[role].get("users") != list(usernames):
             raise ValueError(f"Unexpected Dashboards security mapping: {role}")
+
+
+def provision_default_pattern(api: Api) -> None:
+    settings = api("GET", "/api/opensearch-dashboards/settings", None)
+    if not isinstance(settings, dict) or not isinstance(settings.get("settings"), dict):
+        raise ValueError("Cannot read Dashboards settings")
+    default = settings["settings"].get("defaultIndex", {})
+    if not isinstance(default, dict):
+        raise ValueError("Cannot read the default Dashboards index pattern")
+    result = api("GET", "/api/saved_objects/_find?type=index-pattern&per_page=100", None)
+    if (not isinstance(result, dict) or not isinstance(result.get("saved_objects"), list) or
+            type(result.get("total")) is not int):
+        raise ValueError("Cannot list Dashboards index patterns")
+    if result["total"] > len(result["saved_objects"]):
+        raise ValueError("Too many existing Dashboards index patterns to choose a default safely")
+    pattern_id = None
+    for pattern in result["saved_objects"]:
+        if not isinstance(pattern, dict) or not isinstance(pattern.get("attributes"), dict):
+            raise ValueError("Invalid Dashboards index pattern")
+        if (pattern["attributes"].get("title") == "atls-logs-*" and
+                pattern["attributes"].get("timeFieldName") == "received_at"):
+            pattern_id = pattern.get("id")
+            if not isinstance(pattern_id, str) or not pattern_id:
+                raise ValueError("Invalid Dashboards index pattern identifier")
+            break
+    if pattern_id is None:
+        field_result = api(
+            "GET",
+            "/api/index_patterns/_fields_for_wildcard?pattern=atls-logs-*"
+            "&meta_fields=_source&meta_fields=_id&meta_fields=_index&meta_fields=_score&meta_fields=_type",
+            None,
+        )
+        if (not isinstance(field_result, dict) or not isinstance(field_result.get("fields"), list) or
+                not any(isinstance(field, dict) and field.get("name") == "received_at" and
+                        field.get("type") == "date" for field in field_result["fields"])):
+            raise ValueError("Cannot discover the received_at date field for the Dashboards index pattern")
+        pattern_id = DEFAULT_PATTERN_ID
+        api("POST", f"/api/saved_objects/index-pattern/{pattern_id}", {
+            "attributes": {"title": "atls-logs-*", "displayName": "ATLS Logs", "timeFieldName": "received_at",
+                           "fields": json.dumps(field_result["fields"])},
+        })
+    if default.get("userValue"):
+        return
+    api("POST", "/api/opensearch-dashboards/settings", {"changes": {"defaultIndex": pattern_id}})
+    verified = api("GET", "/api/opensearch-dashboards/settings", None)
+    if (not isinstance(verified, dict) or not isinstance(verified.get("settings"), dict) or
+            not isinstance(verified["settings"].get("defaultIndex"), dict) or
+            verified["settings"]["defaultIndex"].get("userValue") != pattern_id):
+        raise ValueError("Cannot verify the default Dashboards index pattern")
+
+
+def bootstrap_default(api: Api, address: str, hostname: str, certificate: str) -> None:
+    resources = (BOOTSTRAP_ROLE, BOOTSTRAP_MAPPING, BOOTSTRAP_USER)
+    for resource in resources:
+        require_absent(api, resource)
+    user_mapping = "_plugins/_security/api/rolesmapping/kibana_user"
+    original = api("GET", user_mapping, None)
+    if not isinstance(original, dict) or not isinstance(original.get("kibana_user"), dict):
+        raise ValueError("Cannot read Dashboards user mapping")
+    original_mapping = original["kibana_user"]
+    expected_users = list(MAPPINGS[user_mapping])
+    if (original_mapping.get("users") != expected_users or original_mapping.get("backend_roles") or
+            original_mapping.get("and_backend_roles") or original_mapping.get("hosts")):
+        raise ValueError("Dashboards user mapping changed; inspect it before provisioning the default pattern")
+    password = secrets.token_hex(32)
+    context = ssl.create_default_context(cafile=certificate)
+    if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+
+    class BoundHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            raw = socket.create_connection((address, self.port), self.timeout, self.source_address)
+            self.sock = context.wrap_socket(raw, server_hostname=self.host)
+
+    cookie = ""
+
+    def dashboard_api(method: str, resource: str, body: object) -> object:
+        connection = BoundHTTPSConnection(hostname, 5601, timeout=30, context=context)
+        try:
+            headers = {"osd-xsrf": "atls-setup", "Content-Type": "application/json"}
+            if cookie:
+                headers["Cookie"] = cookie
+            connection.request(method, resource, None if body is None else json.dumps(body), headers)
+            response = connection.getresponse()
+            payload = response.read()
+            if response.status >= 400:
+                raise ValueError(f"Dashboards {method} {resource} returned HTTP {response.status}")
+            if resource == "/auth/login":
+                nonlocal_cookie = next((value.split(";", 1)[0] for name, value in response.getheaders()
+                                        if name.lower() == "set-cookie" and
+                                        value.startswith("security_authentication=")), "")
+                if not nonlocal_cookie:
+                    raise ValueError("Dashboards login did not return an authentication cookie")
+                return nonlocal_cookie
+            return json.loads(payload)
+        except http.client.HTTPException as error:
+            raise ValueError(f"Dashboards {method} {resource} failed: {error}") from error
+        finally:
+            connection.close()
+
+    cleanup_errors = []
+    mapping_attempted = False
+    try:
+        api("PUT", BOOTSTRAP_ROLE, {
+            "cluster_permissions": [],
+            "index_permissions": [{
+                "index_patterns": ["atls-logs-*"],
+                "allowed_actions": ["indices:admin/get", "indices:admin/mappings/get",
+                                    "indices:admin/mappings/fields/get", "indices:data/read/field_caps*",
+                                    "indices:admin/aliases/get", "indices:admin/resolve/index"],
+            }],
+            "tenant_permissions": [{"tenant_patterns": ["global"], "allowed_actions": ["kibana_all_write"]}],
+        })
+        api("PUT", BOOTSTRAP_MAPPING, {"users": [BOOTSTRAP_NAME]})
+        api("PUT", BOOTSTRAP_USER, {"password": password})
+        mapping_attempted = True
+        api("PUT", user_mapping, {"users": [*expected_users, BOOTSTRAP_NAME]})
+        login = dashboard_api("POST", "/auth/login", {"username": BOOTSTRAP_NAME, "password": password})
+        if not isinstance(login, str):
+            raise ValueError("Invalid Dashboards authentication cookie")
+        cookie = login
+        identity = dashboard_api("GET", "/api/v1/auth/authinfo", None)
+        if (not isinstance(identity, dict) or not isinstance(identity.get("roles"), list) or
+                BOOTSTRAP_NAME not in identity["roles"] or "kibana_user" not in identity["roles"]):
+            raise ValueError("Dashboards bootstrap roles are not active")
+        provision_default_pattern(dashboard_api)
+    finally:
+        for resource in reversed(resources):
+            try:
+                api("DELETE", resource, None)
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    cleanup_errors.append(f"{resource}: HTTP {error.code}")
+            except (urllib.error.URLError, OSError, ValueError) as error:
+                cleanup_errors.append(f"{resource}: {error}")
+        if mapping_attempted:
+            try:
+                current = api("GET", user_mapping, None)
+                if not isinstance(current, dict) or not isinstance(current.get("kibana_user"), dict):
+                    raise ValueError("Cannot verify Dashboards user mapping")
+                mapping = current["kibana_user"]
+                if mapping.get("backend_roles") or mapping.get("and_backend_roles") or mapping.get("hosts"):
+                    raise ValueError("Dashboards user mapping was modified during provisioning")
+                if mapping.get("users") == [*expected_users, BOOTSTRAP_NAME]:
+                    api("PUT", user_mapping, {"users": expected_users})
+                elif mapping.get("users") != expected_users:
+                    raise ValueError("Dashboards user mapping was modified during provisioning")
+            except (urllib.error.URLError, OSError, ValueError) as error:
+                cleanup_errors.append(f"{user_mapping}: {error}")
+        if cleanup_errors:
+            raise ValueError(f"Dashboards bootstrap cleanup failed: {cleanup_errors}")

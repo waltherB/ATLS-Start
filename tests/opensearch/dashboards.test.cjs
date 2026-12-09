@@ -73,6 +73,15 @@ if (process.env.PHASE === "ready") {
             `Expected a secure ${role} login cookie`);
             const cookie = login.headers["set-cookie"]
                 .find(value => /^security_authentication=[^;]+;/i.test(value)).split(";")[0];
+            const settings = await expectStatus(5601, "/api/opensearch-dashboards/settings", 200, { cookie });
+            assert.equal(JSON.parse(settings.body).settings.defaultIndex.userValue, "atls-logs-default");
+            const pattern = await expectStatus(5601, "/api/saved_objects/index-pattern/atls-logs-default", 200,
+                { cookie });
+            assert.equal(JSON.parse(pattern.body).attributes.title, "atls-logs-*");
+            assert.equal(JSON.parse(pattern.body).attributes.displayName, "ATLS Logs");
+            assert.equal(JSON.parse(pattern.body).attributes.timeFieldName, "received_at");
+            const fields = JSON.parse(JSON.parse(pattern.body).attributes.fields);
+            assert.ok(fields.some(field => field.name === "received_at" && field.type === "date"));
             if (role === "analyst") {
                 const result = await expectStatus(5601,
                     "/api/console/proxy?path=atls-logs-write%2F_search&method=GET", 200,

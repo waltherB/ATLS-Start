@@ -17,6 +17,20 @@ def api(method: str, resource: str, body: object) -> object:
     return atls_search.api(directory, method, resource, body)
 
 
+if os.environ.get("ATLS_DASHBOARDS_BOOTSTRAP") == "yes":
+    atls_dashboards.bootstrap_default(api, "127.0.0.1", "localhost",
+                                      str(root / "dashboards/dashboard.crt"))
+    atls_dashboards.bootstrap_default(api, "127.0.0.1", "localhost",
+                                      str(root / "dashboards/dashboard.crt"))
+    mapping = api("GET", "_plugins/_security/api/rolesmapping/kibana_user", None)
+    if mapping["kibana_user"]["users"] != ["searchadmin", "searchanalyst"]:
+        raise AssertionError("Dashboards user mapping was not restored")
+    for resource in (atls_dashboards.BOOTSTRAP_USER, atls_dashboards.BOOTSTRAP_ROLE,
+                     atls_dashboards.BOOTSTRAP_MAPPING):
+        atls_dashboards.require_absent(api, resource)
+    print("Default Dashboards index pattern provisioned; temporary credentials removed")
+    raise SystemExit(0)
+
 preserved = {
     resource: api("GET", resource, None)
     for resource in (
