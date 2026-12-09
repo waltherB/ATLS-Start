@@ -27,7 +27,9 @@ arch=$(podman info --format '{{.Host.Arch}}') || fail "cannot inspect the Podman
 
 case "$arch" in
     amd64)
-        fail "AMD64 is deferred; the console-enrollment image currently requires ARM64" ;;
+        base_digest=89ea7eb9564cad124823c89f731d6194732478a0f39e6626b971a774029bea59
+        builder_digest=1035b66dd521418d059b344b33867dfd3307593287c89c01d643a3de2f672ce8
+        ;;
     arm64)
         base_digest=fb2022bcbbaab5b3568ec64f43e7340f849676dc284c00c722a21e3e420bfe34
         builder_digest=b6b1398d529c8cfb2f36c6d44bde20caab789955a1e3eabf13dee23366c6f5e0
@@ -44,23 +46,28 @@ if [[ $kind == container ]]; then
     [[ -d "$project_dir/.cache/s3-wheels" ]] || fail \
         "download the pinned S3 wheels into .cache/s3-wheels as described in README.md"
     for application in cockpit opensearch vector dashboards rustfs; do
-        case "$application" in
-            cockpit) application_image="quay.io/cockpit/ws@sha256:74a49f766f55b2aaaf9d23c9b25aaa5763ddbc941ca6087fcecac24cf98cd909" ;;
-            opensearch) application_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a" ;;
-            vector) application_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25" ;;
-            dashboards) application_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd" ;;
-            rustfs) application_image="docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d" ;;
+        case "$arch:$application" in
+            arm64:cockpit) application_image="quay.io/cockpit/ws@sha256:74a49f766f55b2aaaf9d23c9b25aaa5763ddbc941ca6087fcecac24cf98cd909" ;;
+            arm64:opensearch) application_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a" ;;
+            arm64:vector) application_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25" ;;
+            arm64:dashboards) application_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd" ;;
+            arm64:rustfs) application_image="docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d" ;;
+            amd64:cockpit) application_image="quay.io/cockpit/ws@sha256:8f9a20a0cbe2fae44968fc6cedec3df3acc2a8510af2611cf870150b227f0ade" ;;
+            amd64:opensearch) application_image="docker.io/opensearchproject/opensearch@sha256:84871c53f4d8ec5ecc9019d234951ef0c37ca60ced365c9db2ba96e4662daef2" ;;
+            amd64:vector) application_image="docker.io/timberio/vector@sha256:73f0cd0e2c52f5d1f7bad12b1f3f2e9dbb375b469eec8c77fb5ae35c58a8a6d2" ;;
+            amd64:dashboards) application_image="docker.io/opensearchproject/opensearch-dashboards@sha256:0f3b6c765af24db6adecda23fa27830abd93a9ad7961132670481bf81eb3389a" ;;
+            amd64:rustfs) application_image="docker.io/rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774" ;;
         esac
         podman image exists "$application_image" ||
             fail "pull the pinned $application image first: podman pull $application_image"
         image_id=$(podman image inspect --format '{{.Id}}' "$application_image")
         [[ $image_id =~ ^[0-9a-f]{64}$ ]] || fail "cannot identify the pinned $application image"
-        archive="$project_dir/.cache/images/$application-arm64.oci"
+        archive="$project_dir/.cache/images/$application-$arch.oci"
         # A digest-named Docker manifest cannot survive OCI archive conversion under that name.
         podman save --format oci-archive --output "$archive" "$image_id"
         [[ -s $archive ]] || fail "$application image export did not produce an offline archive"
     done
-    podman build --build-arg "BASE_IMAGE=$base_image" \
+    podman build --build-arg "BASE_IMAGE=$base_image" --build-arg "ATLS_ARCH=$arch" \
         --file "$project_dir/Containerfile" --tag "$image" "$project_dir"
     printf '\nBuilt development foundation: %s\n' "$image"
     printf 'This image is not an operational log appliance.\n'
@@ -82,9 +89,13 @@ mkdir -- "$output" || fail "output directory already exists or cannot be created
 
 printf 'Building a development-only %s image in %s\n' "$kind" "$output"
 printf 'Console enrollment enables development SSH/Cockpit access, not logging services.\n'
+config="$project_dir/image-builder.toml"
+if [[ $arch == amd64 ]]; then
+    config="$project_dir/image-builder-amd64.toml"
+fi
 podman run --rm --privileged --security-opt label=type:unconfined_t \
     --volume "$output:/output" \
-    --volume "$project_dir/image-builder.toml:/config.toml:ro" \
+    --volume "$config:/config.toml:ro" \
     --volume "$graph_root:/var/lib/containers/storage" \
     "$builder_image" --type "$kind" "$image"
 case "$kind" in

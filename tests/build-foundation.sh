@@ -7,29 +7,40 @@ cleanup() {
     rm -f -- "$tmp/bin/podman" "$tmp/bin/uname" "$tmp/bin/id" \
         "$tmp/project/scripts/build-foundation" "$tmp/project/Containerfile" \
         "$tmp/project/image-builder.toml" \
+        "$tmp/project/image-builder-amd64.toml" \
         "$tmp/project/.cache/images/cockpit-arm64.oci" \
         "$tmp/project/.cache/images/opensearch-arm64.oci" \
         "$tmp/project/.cache/images/vector-arm64.oci" \
         "$tmp/project/.cache/images/dashboards-arm64.oci" \
+        "$tmp/project/.cache/images/rustfs-arm64.oci" \
+        "$tmp/project/.cache/images/cockpit-amd64.oci" \
+        "$tmp/project/.cache/images/opensearch-amd64.oci" \
+        "$tmp/project/.cache/images/vector-amd64.oci" \
+        "$tmp/project/.cache/images/dashboards-amd64.oci" \
+        "$tmp/project/.cache/images/rustfs-amd64.oci" \
         "$tmp/project/output/arm64-qcow2/qcow2/disk.qcow2" \
+        "$tmp/project/output/amd64-qcow2/qcow2/disk.qcow2" \
         "$tmp/custom-output/arm64-qcow2/qcow2/disk.qcow2" \
         "$tmp/calls" "$tmp/stdout" "$tmp/stderr"
     rmdir "$tmp/custom-output/arm64-qcow2/qcow2" \
         "$tmp/custom-output/arm64-qcow2" "$tmp/custom-output"
     rmdir "$tmp/project/output/arm64-qcow2/qcow2" 2>/dev/null || true
     rmdir "$tmp/project/output/arm64-qcow2" 2>/dev/null || true
+    rmdir "$tmp/project/output/amd64-qcow2/qcow2" 2>/dev/null || true
+    rmdir "$tmp/project/output/amd64-qcow2" 2>/dev/null || true
     rmdir "$tmp/project/output/arm64-vmdk" 2>/dev/null || true
     rmdir "$tmp/project/output/arm64-iso" 2>/dev/null || true
-    rmdir "$tmp/project/.cache/images" "$tmp/project/.cache"
+    rmdir "$tmp/project/.cache/images" "$tmp/project/.cache/s3-wheels" "$tmp/project/.cache"
     rmdir "$tmp/project/output" 2>/dev/null || true
     rmdir "$tmp/project/scripts" "$tmp/project" "$tmp/bin" "$tmp"
 }
 trap cleanup EXIT
 
-mkdir -p "$tmp/bin" "$tmp/project/scripts"
+mkdir -p "$tmp/bin" "$tmp/project/scripts" "$tmp/project/.cache/s3-wheels"
 cp "$project_dir/scripts/build-foundation" "$tmp/project/scripts/"
 cp "$project_dir/Containerfile" "$tmp/project/"
 cp "$project_dir/image-builder.toml" "$tmp/project/"
+cp "$project_dir/image-builder-amd64.toml" "$tmp/project/"
 
 cat > "$tmp/bin/podman" <<'EOF'
 #!/usr/bin/env bash
@@ -113,10 +124,12 @@ grep -Fq -- "$custom_output/arm64-qcow2:/output" "$tmp/calls"
 
 : > "$tmp/calls"
 export TEST_ARCH=amd64
-if run container; then
-    echo "Expected deferred AMD64 enrollment image to be rejected" >&2
-    exit 1
-fi
+run container
+grep -q 'registry.redhat.io/rhel10/rhel-bootc@sha256:89ea7e' "$tmp/calls"
+grep -q -- '--build-arg ATLS_ARCH=amd64' "$tmp/calls"
+run qcow2
+grep -q 'registry.redhat.io/rhel10/bootc-image-builder@sha256:1035b6' "$tmp/calls"
+grep -q -- 'image-builder-amd64.toml:/config.toml:ro' "$tmp/calls"
 export TEST_ARCH=arm64
 export TEST_SAVE_FAIL=yes
 if run container; then

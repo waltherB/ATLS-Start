@@ -23,11 +23,12 @@ from dataclasses import asdict, dataclass
 from typing import TypedDict
 
 if __package__:
-    from . import atls_archive, atls_dashboards, atls_forensics, atls_search
+    from . import atls_archive, atls_dashboards, atls_forensics, atls_platform, atls_search
 else:
     import atls_archive
     import atls_dashboards
     import atls_forensics
+    import atls_platform
     import atls_search
 
 
@@ -57,16 +58,16 @@ MANAGEMENT_ZONE = Path("/etc/firewalld/zones/public.xml")
 ETC = Path("/etc/atls")
 VECTOR_ASSETS = Path("/usr/share/atls/vector")
 IMAGES = {
-    "opensearch": "6363ec24ee7f784c1702b5c2f35700807d414de34c55c9f7a90e427f8f326c61",
-    "vector": "dad0f53c7dbd8585a6cb815ac1700119bb362e3dc47087064b82ca5f1c51eaee",
+    name: atls_platform.IMAGE_IDS[atls_platform.architecture()][name]
+    for name in ("opensearch", "vector")
 }
 SECRETS = {
     "atls-search-ca": "ca.crt", "atls-search-node-cert": "node.crt",
     "atls-search-node-key": "node.key", "atls-vector-cert": "vector.crt",
     "atls-vector-key": "vector.key",
 }
-DASHBOARDS_IMAGE = "b6c08f4209d0c86f1165e6965c51e8f2193a9c88592f677f74ffecb1681da532"
-ARCHIVE_IMAGE = "76e467ade73b068c8ff814d870c37e6e4d704c95f9b40e7edca4d0ef06d458c1"
+DASHBOARDS_IMAGE = atls_platform.IMAGE_IDS[atls_platform.architecture()]["dashboards"]
+ARCHIVE_IMAGE = atls_platform.IMAGE_IDS[atls_platform.architecture()]["rustfs"]
 ARCHIVE_BUCKET = "atls-operational"
 ARCHIVE_ENDPOINT = "https://127.0.0.1:9000"
 ARCHIVE_INSTALLATION_QUALIFIED = False
@@ -1087,7 +1088,7 @@ def install_archive(value: object) -> dict[str, object]:
                          f"[default]\naws_access_key_id={writer_access}\naws_secret_access_key={writer_secret}\n")
             record["step"] = "starting-local-s3"
             save_archive_service(record)
-            command(["/usr/bin/podman", "load", "--input", "/usr/share/atls/images/rustfs-arm64.oci"], timeout=180)
+            command(["/usr/bin/podman", "load", "--input", atls_platform.image_path("rustfs")], timeout=180)
             command(["/usr/bin/podman", "image", "inspect", ARCHIVE_IMAGE], timeout=15)
             for name, filename in ARCHIVE_SECRETS.items():
                 command(["/usr/bin/podman", "secret", "create", name, str(ARCHIVE_PRIVATE / filename)])
@@ -1946,7 +1947,7 @@ def install_dashboards(value: object) -> dict[str, object]:
         runtime_port_added = False
         permanent_port_added = False
         try:
-            command(["/usr/bin/podman", "load", "--input", "/usr/share/atls/images/dashboards-arm64.oci"], timeout=180)
+            command(["/usr/bin/podman", "load", "--input", atls_platform.image_path("dashboards")], timeout=180)
             command(["/usr/bin/podman", "image", "inspect", DASHBOARDS_IMAGE], timeout=15)
             with tempfile.TemporaryDirectory(prefix="atls-dashboards-", dir="/run") as temporary:
                 directory = Path(temporary)
@@ -2119,7 +2120,7 @@ def activate_runtime(value: object) -> dict[str, object]:
         save_runtime(record)
         try:
             for name, image in IMAGES.items():
-                command(["/usr/bin/podman", "load", "--input", f"/usr/share/atls/images/{name}-arm64.oci"], timeout=180)
+                command(["/usr/bin/podman", "load", "--input", atls_platform.image_path(name)], timeout=180)
                 command(["/usr/bin/podman", "image", "inspect", image], timeout=15)
             for name, filename in SECRETS.items():
                 command(["/usr/bin/podman", "secret", "create", name, str(SEARCH / "tls" / filename)])

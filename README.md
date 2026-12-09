@@ -1,6 +1,6 @@
 # ATLS Simple
 
-This project provides an **ARM64 logging development preview**. It must not be
+This project provides a **logging development preview**. It must not be
 deployed to customers. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for the approved design and acceptance gates.
 
@@ -51,8 +51,8 @@ are not implemented.
 
 Requires Podman, access to `registry.redhat.io`, and appropriate Red Hat
 entitlement/repository access. The script selects pinned RHEL bootc and
-bootc-image-builder images for a native `arm64` Podman host. AMD64 is explicitly
-deferred until the ARM64 implementation is finished.
+bootc-image-builder images for a native `arm64` or `amd64` Podman host. AMD64
+support is experimental and requires its own appliance qualification.
 Registry authentication and RHEL package repository entitlement are separate:
 an HTTP 403 from `cdn.redhat.com` during `dnf install` means the build host's
 repository access must be resolved. Do not copy subscription credentials into
@@ -70,12 +70,16 @@ podman pull docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f
 bash scripts/build-foundation container
 ```
 
+The image pull commands above are for ARM64; the AMD64 pinned digests are
+specified in `scripts/build-foundation`. Pull those AMD64 images on an AMD64
+build host before running the build script.
+
 This builds `localhost/atls-simple-foundation:dev-<arch>` in the current user's
 Podman storage and bundles pinned Cockpit, OpenSearch, Vector, Dashboards and
 RustFS images offline. Bundling RustFS does not install or activate an archive.
 Archives are exported by verified image ID rather than a Docker manifest digest:
 OCI conversion can change that manifest's digest. Runtime Quadlets use the pinned
-ARM64 image IDs and never pull from a registry.
+architecture-specific image IDs and never pull from a registry.
 The intermediate archive is cached in `.cache/images/`. S3 client wheels are
 downloaded separately before the build and hash-checked again during offline
 installation into the image; credentials are not needed for this download.
@@ -104,7 +108,19 @@ installer and can modify a target disk; never boot an unreviewed installer on a
 machine with important data. A successful build alone does not prove that the
 image boots, installs offline, or is supported on a particular hypervisor.
 
-## Testing the ARM64 logging preview
+## Testing development previews
+
+AMD64 builds are experimental and not yet qualified in VMware. Use an AMD64 UEFI
+VM with 4 vCPUs, 16 GiB RAM and an empty separate data disk of at least 1.1 TB
+for the small profile; thin provisioning is suitable for testing. The initial
+enrollment prompts appear on the graphical VM console. The development image is
+`output/logging-preview-amd64-v1/atls-simple-amd64-logging-preview.qcow2`;
+its matching `.vmdk` is stream-optimized for import or conversion into VMware's
+native disk format, not a directly writable virtual disk. Both have adjacent
+SHA-256 checksum files. UEFI boot and the graphical enrollment prompt were
+checked in an emulated disposable VM; VMware operation, authenticated Cockpit
+and logging have not been qualified on AMD64. Local archive installation and
+forensic delivery remain disabled.
 
 The latest development test image is
 `output/logging-preview-v9/atls-simple-arm64-logging-preview.qcow2` with its

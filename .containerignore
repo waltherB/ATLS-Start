@@ -22,5 +22,10 @@ components/*
 !.cache/images/vector-arm64.oci
 !.cache/images/dashboards-arm64.oci
 !.cache/images/rustfs-arm64.oci
+!.cache/images/cockpit-amd64.oci
+!.cache/images/opensearch-amd64.oci
+!.cache/images/vector-amd64.oci
+!.cache/images/dashboards-amd64.oci
+!.cache/images/rustfs-amd64.oci
 !.cache/s3-wheels/
 !.cache/s3-wheels/*.whl

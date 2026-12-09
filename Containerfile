@@ -1,5 +1,6 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
+ARG ATLS_ARCH=arm64
 
 LABEL org.opencontainers.image.title="ATLS Simple bootc foundation"
 LABEL org.opencontainers.image.description="Development-only OS foundation; not a logging appliance"
@@ -18,19 +19,21 @@ COPY components/quadlet/ /usr/share/containers/systemd/
 COPY components/vector/ /usr/share/atls/vector/
 COPY components/opensearch/ /usr/share/atls/opensearch/
 COPY components/host/ /usr/share/atls/host/
-COPY .cache/images/cockpit-arm64.oci /usr/share/atls/images/cockpit-arm64.oci
-COPY .cache/images/opensearch-arm64.oci /usr/share/atls/images/opensearch-arm64.oci
-COPY .cache/images/vector-arm64.oci /usr/share/atls/images/vector-arm64.oci
-COPY .cache/images/dashboards-arm64.oci /usr/share/atls/images/dashboards-arm64.oci
-COPY .cache/images/rustfs-arm64.oci /usr/share/atls/images/rustfs-arm64.oci
+COPY .cache/images/cockpit-${ATLS_ARCH}.oci /usr/share/atls/images/cockpit-${ATLS_ARCH}.oci
+COPY .cache/images/opensearch-${ATLS_ARCH}.oci /usr/share/atls/images/opensearch-${ATLS_ARCH}.oci
+COPY .cache/images/vector-${ATLS_ARCH}.oci /usr/share/atls/images/vector-${ATLS_ARCH}.oci
+COPY .cache/images/dashboards-${ATLS_ARCH}.oci /usr/share/atls/images/dashboards-${ATLS_ARCH}.oci
+COPY .cache/images/rustfs-${ATLS_ARCH}.oci /usr/share/atls/images/rustfs-${ATLS_ARCH}.oci
 RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll && \
     install -m 0755 /usr/share/atls/host/atls_setup.py /usr/libexec/atls-setup && \
     install -m 0644 /usr/share/atls/host/atls_search.py /usr/libexec/atls_search.py && \
     install -m 0644 /usr/share/atls/host/atls_archive.py /usr/libexec/atls_archive.py && \
     install -m 0644 /usr/share/atls/host/atls_forensics.py /usr/libexec/atls_forensics.py && \
+    install -m 0644 /usr/share/atls/host/atls_platform.py /usr/libexec/atls_platform.py && \
     install -m 0644 /usr/share/atls/host/atls_dashboards.py /usr/libexec/atls_dashboards.py && \
     install -m 0755 /usr/share/atls/host/atls-load-cockpit /usr/libexec/atls-load-cockpit && \
     install -m 0644 /usr/share/atls/host/atls-enroll.service /usr/lib/systemd/system/ && \
+    python3 /usr/libexec/atls_platform.py configure-quadlets "$ATLS_ARCH" && \
     install -m 0644 /usr/share/atls/host/atls-cockpit-image.service /usr/lib/systemd/system/ && \
     install -m 0644 /usr/share/atls/host/atls-runtime.service \
         /usr/share/atls/host/atls-guardrails.service /usr/share/atls/host/atls-guardrails.timer \
