@@ -1,0 +1,9 @@
+[Unit]
+Description=Collect ATLS health incidents
+ConditionPathExists=/etc/atls/console-enrolled
+After=atls-guardrails.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/libexec/atls-health collect
+TimeoutStartSec=180

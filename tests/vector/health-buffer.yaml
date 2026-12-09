@@ -1,0 +1,10 @@
+data_dir: /tmp
+sinks:
+  search:
+    type: blackhole
+    inputs:
+      - raw_envelope
+    buffer:
+      type: disk
+      max_size: 268435488
+      when_full: block

@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect ATLS health every minute
+ConditionPathExists=/etc/atls/console-enrolled
+
+[Timer]
+OnBootSec=45sec
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

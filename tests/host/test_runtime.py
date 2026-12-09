@@ -114,7 +114,11 @@ class RuntimeTests(unittest.TestCase):
     def test_bootstrap_is_nonroot_and_removes_temporary_admin_secrets_even_on_failure(self) -> None:
         for failed in (False, True):
             with self.subTest(failed=failed), contextlib.ExitStack() as stack:
-                self.fixture(stack)
+                directory, _ = self.fixture(stack)
+                search = directory / "search"
+                search.mkdir()
+                (search / "opensearch.yml").write_text("cluster.name: atls-start\n")
+                stack.enter_context(mock.patch.object(setup, "SEARCH", search))
                 calls = []
 
                 def execute(args, **kwargs):
@@ -139,6 +143,18 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(len(created), 12)
                 self.assertEqual(created, removed)
                 self.assertTrue(any(args[1:4] == ["rm", "--force", "--ignore"] for args in calls))
+
+    def test_bootstrap_uses_the_prepared_legacy_or_current_cluster_name(self) -> None:
+        for cluster in ("atls-simple", "atls-start"):
+            with self.subTest(cluster=cluster), contextlib.ExitStack() as stack:
+                directory, command = self.fixture(stack)
+                search = directory / "search"
+                search.mkdir()
+                (search / "opensearch.yml").write_text(f"cluster.name: {cluster}\n")
+                stack.enter_context(mock.patch.object(setup, "SEARCH", search))
+                setup.bootstrap_search({})
+                podman_run = next(call.args[0] for call in command.call_args_list if call.args[0][1] == "run")
+                self.assertEqual(podman_run[podman_run.index("-cn") + 1], cluster)
 
     def test_readiness_waits_for_shard_recovery_not_just_an_http_response(self) -> None:
         with (mock.patch.object(setup.atls_search, "api", side_effect=[

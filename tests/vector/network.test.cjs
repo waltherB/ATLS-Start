@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const dgram = require("node:dgram");
 const net = require("node:net");
+const http = require("node:http");
 const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const { events, waitForEvents } = require("./events.cjs");
@@ -89,4 +90,24 @@ test("TCP and UDP share port 514 with correct framing and transport identity", {
         assert.equal(parsed.length, 2, "Both RFC 3164 and RFC 5424 must parse");
         assert.ok(parsed.some(event => event.syslog.message === "login failed"));
     }
+    let metrics = "";
+    for (let attempt = 0; attempt < 30; attempt++) {
+        metrics = await new Promise((resolve, reject) => {
+            http.get("http://127.0.0.1:9598/metrics", response => {
+                let body = "";
+                response.setEncoding("utf8");
+                response.on("data", chunk => { body += chunk; });
+                response.on("end", () => resolve(body));
+            }).on("error", reject);
+        });
+        if (metrics.includes("atls_unparsed_events_total") && metrics.includes("vector_buffer_size_bytes"))
+            break;
+        await delay(500);
+    }
+    assert.match(metrics, /atls_unparsed_events_total(?:\{[^}]*\})?\s+[1-9]/);
+    assert.match(metrics, /vector_component_sent_events_total\{[^}]*component_id="ingest_tcp"/);
+    assert.match(metrics, /vector_buffer_size_bytes\{[^}]*component_id="search"/);
+    assert.match(metrics, /vector_buffer_max_size_bytes\{[^}]*component_id="search"/);
+    const errors = metrics.split("\n").filter(line => /component_(errors|discarded)_events_total|component_errors_total/.test(line));
+    assert.ok(errors.some(line => /component_id="syslog_tcp"/.test(line)), errors.join("\n"));
 });

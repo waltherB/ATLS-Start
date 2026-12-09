@@ -1,15 +1,18 @@
-# ATLS Simple
+# ATLS Start
 
 This project provides a **logging development preview**. It must not be
 deployed to customers. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for the approved design and acceptance gates.
+The [production checklist](PRODUCTION-CHECKLIST.md) tracks the remaining version 1
+release work.
 
 The image includes local-console administrator enrollment, key-only remote SSH,
 an offline-bundled non-root Cockpit web container, and an ATLS setup/status
 page. Host packages `cockpit-bridge` and `cockpit-system` provide the bridge and
 browser shell; native `cockpit-ws` is excluded because the web service runs in
-the container. Cockpit authenticates to the host bridge through loopback SSH. The page
-reports systemd state, not continuous end-to-end application health.
+the container. Cockpit authenticates to the host bridge through loopback SSH.
+The ATLS Start page groups setup into storage, search, logging, Dashboards and
+certificates, archive, and advanced sections.
 Vector/OpenSearch remain inactive until separate Cockpit setup and activation.
 Do not install this development preview on a customer machine.
 
@@ -47,6 +50,39 @@ Production delivery guarantees, disk exhaustion, and power-loss recovery remain
 unqualified. Optional modules
 are not implemented.
 
+### Health and alerts
+
+The health timer runs after console enrollment and collects approximately every
+minute. Cockpit refreshes the last report every 30 seconds; administrative
+access is required. Active incidents and up to 100 recovered incidents are
+stored locally and changes are written to the system journal. A missing, stale,
+or unreadable report is shown as monitoring unavailable.
+
+Checks include configured service and listener states, disk quota and OS
+usage, Vector sink errors and buffer usage, receiver errors and discarded
+events, unparsed syslog, failed OpenSearch ISM actions, archive service and
+lifecycle configuration, and certificate expiry. Disk and queue warnings begin
+at 70%, critical at 80%; critical clears below 75% and warning clears below
+65%. The existing disk guardrail independently pauses ingest at 90% and
+resumes only below 75%. A queue also warns after three consecutive increases
+of at least 0.1 percentage points while at least 10% full. Customer and internal
+certificates warn at 30 days and are critical at seven; generated Cockpit and
+Dashboards certificates warn at three days and are critical at one.
+
+Vector metrics are exposed only on loopback TCP 9598. Queue usage can be
+unavailable until Vector emits its first buffer sample; this is reported, not
+treated as zero. The collector does not send email or external notifications,
+and does not perform synthetic end-to-end probes. Unparsed records are
+preserved, not necessarily rejected. UDP losses before receipt cannot be
+measured by the appliance, and TCP receipt is not a durable acknowledgement.
+This monitoring is a development feature and still requires the failure
+injection and customer-environment qualification in the production checklist.
+
+The new cluster name and Vector monitoring configuration apply to newly
+prepared installations. Existing prepared configurations retain their original
+cluster name; there is no qualified upgrade or automatic migration for an
+already installed appliance.
+
 ## Build the foundation
 
 Requires Podman, access to `registry.redhat.io`, and appropriate Red Hat
@@ -74,7 +110,7 @@ The image pull commands above are for ARM64; the AMD64 pinned digests are
 specified in `scripts/build-foundation`. Pull those AMD64 images on an AMD64
 build host before running the build script.
 
-This builds `localhost/atls-simple-foundation:dev-<arch>` in the current user's
+This builds `localhost/atls-start-foundation:dev-<arch>` in the current user's
 Podman storage and bundles pinned Cockpit, OpenSearch, Vector, Dashboards and
 RustFS images offline. Bundling RustFS does not install or activate an archive.
 Archives are exported by verified image ID rather than a Docker manifest digest:
@@ -195,7 +231,7 @@ before `getty.target`. Earlier images are unchanged. Disk-image builds use
    until enrollment finishes.
 5. Open **`https://<selected-management-IP>:9090/`** and log in as `atlsadmin`
    with that password. Check the self-signed certificate fingerprint against
-   the one printed at enrollment. Open **ATLS Simple** for the status preview.
+   the one printed at enrollment. Open **ATLS Start** for the status preview.
    The container's systemd unit is **`atls-cockpit.service`**, not `cockpit.service`;
    use `systemctl status atls-cockpit.service` for diagnostics.
 6. For SSH, use `ssh atlsadmin@<selected-management-IP>` with the enrolled key.
@@ -276,7 +312,8 @@ automated browser-rendering test.
 
 ### Dedicated-disk setup (current source)
 
-Open **ATLS Simple > Dedicated-disk setup** in v6 or after rebuilding the source.
+Open **ATLS Start > 1. Storage** after rebuilding the source. Older
+images use the previous ATLS Simple name.
 Choose a sizing profile, explicitly select an empty dedicated disk, and review
 the retention target and optional plaintext TCP/UDP 514 proposals. Both listeners
 default to disabled. The form never automatically selects a data disk.
@@ -385,8 +422,9 @@ The archive prerequisite is free VG capacity after existing allocations, not the
 disk's nominal size. Required unallocated capacity is 661.08 GB for small
 (511.08 GB archive filesystem plus 150 GB headroom), 3,551.08 GB for medium, and
 14,201.08 GB for large. In the reported 1.1 TB test deployment, only 310.89 GB
-was free, leaving a 350.19 GB shortfall. The preview's additional-space
-requirement is authoritative. The current workflow supports one PV in
+was free, leaving a 350.19 GB shortfall; a 1.5 TB disk worked in a subsequent
+test. This is not a guaranteed minimum for every deployment. The preview's
+additional-space requirement is authoritative. The current workflow supports one PV in
 `atls_data`; adding another PV to that VG is not a supported way to meet this
 prerequisite.
 An experimental allocator and recovery journal have been exercised on an isolated
@@ -878,6 +916,10 @@ After pulling the same pinned OpenSearch, Vector, and Node images:
 ```sh
 bash scripts/test-opensearch-security
 ```
+
+Set `ATLS_TEST_HEALTH_CHECK=yes` to also exercise the collector's retention
+checks against that isolated OpenSearch instance. This requires the pinned
+RHEL bootc test image used by the host tests.
 
 This ARM64 rootless test enables the OpenSearch security plugin with generated,
 one-day test certificates, verified HTTP/transport TLS, and no demo configuration

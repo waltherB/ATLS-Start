@@ -3,7 +3,7 @@ FROM ${BASE_IMAGE}
 ARG ATLS_ARCH=arm64
 ARG ATLS_ENABLE_UNQUALIFIED_ARCHIVE=0
 
-LABEL org.opencontainers.image.title="ATLS Simple bootc foundation"
+LABEL org.opencontainers.image.title="ATLS Start bootc foundation"
 LABEL org.opencontainers.image.description="Development-only OS foundation; not a logging appliance"
 
 RUN dnf -y --exclude=cockpit-ws install podman cockpit-bridge cockpit-storaged cockpit-system firewalld openssh-server sudo \
@@ -32,6 +32,8 @@ COPY .cache/images/dashboards-${ATLS_ARCH}.oci /usr/share/atls/images/dashboards
 COPY .cache/images/rustfs-${ATLS_ARCH}.oci /usr/share/atls/images/rustfs-${ATLS_ARCH}.oci
 RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll && \
     install -m 0755 /usr/share/atls/host/atls_setup.py /usr/libexec/atls-setup && \
+    install -m 0644 /usr/share/atls/host/atls_setup.py /usr/libexec/atls_setup.py && \
+    install -m 0755 /usr/share/atls/host/atls_health.py /usr/libexec/atls-health && \
     install -m 0644 /usr/share/atls/host/atls_search.py /usr/libexec/atls_search.py && \
     install -m 0644 /usr/share/atls/host/atls_archive.py /usr/libexec/atls_archive.py && \
     install -m 0644 /usr/share/atls/host/atls_forensics.py /usr/libexec/atls_forensics.py && \
@@ -43,6 +45,7 @@ RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll &&
     install -m 0644 /usr/share/atls/host/atls-cockpit-image.service /usr/lib/systemd/system/ && \
     install -m 0644 /usr/share/atls/host/atls-runtime.service \
         /usr/share/atls/host/atls-guardrails.service /usr/share/atls/host/atls-guardrails.timer \
+        /usr/share/atls/host/atls-health.service /usr/share/atls/host/atls-health.timer \
         /usr/share/atls/host/atls-dashboards-start.service \
         /usr/share/atls/host/atls-certificates-renew.service \
         /usr/share/atls/host/atls-certificates-renew.timer \
@@ -50,5 +53,5 @@ RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll &&
     install -d /usr/lib/systemd/system/sshd.service.d && \
     install -m 0644 /usr/share/atls/host/sshd-enrollment.conf \
         /usr/lib/systemd/system/sshd.service.d/10-atls-enrollment.conf && \
-    systemctl enable atls-enroll.service atls-runtime.service atls-guardrails.timer \
+    systemctl enable atls-enroll.service atls-runtime.service atls-guardrails.timer atls-health.timer \
         atls-dashboards-start.service atls-certificates-renew.timer

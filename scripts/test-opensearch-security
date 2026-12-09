@@ -6,11 +6,12 @@ search_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb52
 vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
 node_image="docker.io/library/node@sha256:dbfc182a6fa77abdfded8170166d26879e4ed30401683c2e46f1acd5ba55805d"
 dashboards_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd"
-helper_image="${ATLS_TEST_HELPER_IMAGE:-localhost/atls-simple-foundation:dev-arm64}"
+helper_image="${ATLS_TEST_HELPER_IMAGE:-localhost/atls-start-foundation:dev-arm64}"
 prepared_search="${ATLS_TEST_SEARCH_ENROLLMENT:-no}"
 test_dashboards="${ATLS_TEST_DASHBOARDS:-no}"
 test_lifecycle="${ATLS_TEST_ISM_LIFECYCLE:-yes}"
 test_archive_replay="${ATLS_TEST_ARCHIVE_REPLAY:-no}"
+test_health="${ATLS_TEST_HEALTH_CHECK:-no}"
 [[ $prepared_search == yes || $prepared_search == no ]] || {
     echo "ATLS_TEST_SEARCH_ENROLLMENT must be yes or no" >&2
     exit 1
@@ -27,6 +28,10 @@ test_archive_replay="${ATLS_TEST_ARCHIVE_REPLAY:-no}"
     echo "ATLS_TEST_ARCHIVE_REPLAY must be yes or no" >&2
     exit 1
 }
+[[ $test_health == yes || $test_health == no ]] || {
+    echo "ATLS_TEST_HEALTH_CHECK must be yes or no" >&2
+    exit 1
+}
 [[ $test_dashboards != yes || $prepared_search == yes ]] || {
     echo "Dashboards qualification requires ATLS_TEST_SEARCH_ENROLLMENT=yes" >&2
     exit 1
@@ -41,7 +46,7 @@ if [[ $prepared_search == yes ]]; then
     }
 fi
 replay_image="registry.redhat.io/rhel10/rhel-bootc@sha256:fb2022bcbbaab5b3568ec64f43e7340f849676dc284c00c722a21e3e420bfe34"
-if [[ $test_archive_replay == yes ]] && ! podman image exists "$replay_image"; then
+if [[ $test_archive_replay == yes || $test_health == yes ]] && ! podman image exists "$replay_image"; then
     printf 'Pull the pinned replay test image first: podman pull %s\n' "$replay_image" >&2
     exit 1
 fi
@@ -204,7 +209,7 @@ run_helper() {
 run_helper --memory 384m --env 'JAVA_OPTS=-Xms32m -Xmx128m' \
     --volume "$work/admin:/admin:ro" --volume "$work/security:/bootstrap:ro" \
     --entrypoint /usr/share/opensearch/plugins/opensearch-security/tools/securityadmin.sh \
-    "$search_image" -h localhost -p 9200 -cn atls-simple -cd /bootstrap \
+    "$search_image" -h localhost -p 9200 -cn atls-start -cd /bootstrap \
     -cacert /admin/ca.crt -cert /admin/admin.crt -key /admin/admin.key
 
 run_node() {
@@ -215,6 +220,13 @@ run_node() {
         "$node_image" node --test /tests/security.test.cjs
 }
 run_node setup
+if [[ $test_health == yes ]]; then
+    run_helper --memory 256m --env ATLS_DISPOSABLE_HEALTH_TEST=yes --env "PREPARED_SEARCH=$prepared_search" \
+        --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/project \
+        --volume "$work:/certs:rw" --volume "$project_dir/components:/project/components:ro" \
+        --volume "$project_dir/tests/host/health_search.py:/test.py:ro" \
+        --entrypoint /usr/bin/python3 "$replay_image" /test.py
+fi
 if [[ $test_archive_replay == yes ]]; then
     run_helper --memory 256m --env ATLS_DISPOSABLE_ARCHIVE_REPLAY_TEST=yes \
         --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONPATH=/project \

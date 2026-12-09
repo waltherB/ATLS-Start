@@ -43,14 +43,14 @@ trap 'exit 143' TERM
 
 container=$(podman run -d --pull=never --network none --memory 256m \
     --userns=keep-id:uid=65532,gid=65532 --user 65532:65532 \
-    --read-only --cap-drop all --cap-add NET_BIND_SERVICE \
+    --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop all --cap-add NET_BIND_SERVICE \
     --security-opt no-new-privileges --security-opt label=disable \
     --volume "$project_dir/components/vector:/component:ro" \
     --volume "$project_dir/tests/vector:/tests:ro" \
     --volume "$work:/output:rw" \
     "$vector_image" --internal-log-rate-limit 0 \
-    --config /component/envelope.yaml --config /component/syslog-tcp.yaml \
-    --config /component/syslog-udp.yaml --config /tests/tls-output.yaml)
+    --config /component/envelope.yaml --config /component/health-metrics.yaml --config /component/syslog-tcp.yaml \
+    --config /component/syslog-udp.yaml --config /tests/tls-output.yaml --config /tests/health-buffer.yaml)
 client=$(podman create --pull=never --network "container:$container" --memory 256m \
     --userns "container:$container" --user 65532:65532 \
     --security-opt label=disable \

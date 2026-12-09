@@ -2,7 +2,7 @@
   "version": 1,
   "menu": {
     "overview": {
-      "label": "ATLS Simple",
+      "label": "ATLS Start",
       "path": "index.html",
       "order": 35
     }

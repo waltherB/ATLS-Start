@@ -1476,9 +1476,12 @@ def runtime_configuration(record: dict[str, object]) -> Configuration:
         raise SetupError("Runtime plan does not match healthy dedicated storage")
     if not search_status().get("retention_prepared"):
         raise SetupError("Prepared search credentials or retention are unavailable")
+    manifest = mapping(record.get("files"), "Runtime manifest")
     expected = {"opensearch/opensearch.yml"}
     if listener_protocols(config):
         expected.update(("vector/envelope.yaml", "vector/search-sink.yaml"))
+        if "vector/health-metrics.yaml" in manifest:
+            expected.add("vector/health-metrics.yaml")
         expected.update(f"vector/syslog-{protocol}.yaml" for protocol in listener_protocols(config))
     archive = archive_service_record()
     if archive is not None:
@@ -1491,7 +1494,6 @@ def runtime_configuration(record: dict[str, object]) -> Configuration:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644 or
                 hashlib.sha256(ARCHIVE_VECTOR_OVERRIDE.read_bytes()).hexdigest() != archive.get("override_sha256")):
             raise SetupError("Archive Vector service configuration has drifted")
-    manifest = mapping(record.get("files"), "Runtime manifest")
     if set(manifest) != expected:
         raise SetupError("Runtime configuration manifest is incomplete or unsupported")
     for relative, digest in manifest.items():
@@ -1827,7 +1829,7 @@ def renew_one_certificate(service: str) -> dict[str, object]:
         if entry.get("source") != "generated":
             raise SetupError("Cockpit certificate is not managed as generated; replace it explicitly")
         address, _ = atls_dashboards.management_endpoint(MANAGEMENT_ZONE.read_text())
-        certificate, key, details = create_self_signed_certificate("ATLS-Simple", address)
+        certificate, key, details = create_self_signed_certificate("ATLS-Start", address)
         replace_cockpit_material(certificate, key, details, address, "generated")
     elif service == "dashboards":
         if not DASHBOARDS_STATE.is_file():
@@ -2055,6 +2057,11 @@ def wait_vector(config: Configuration) -> None:
 
 
 def bootstrap_search(record: dict[str, object]) -> None:
+    cluster_names = re.findall(r"^cluster\.name:\s*(atls-simple|atls-start)\s*$",
+                               (SEARCH / "opensearch.yml").read_text(), re.MULTILINE)
+    if len(cluster_names) != 1:
+        raise SetupError("Prepared search cluster name is missing or unsupported")
+    cluster_name = cluster_names[0]
     name = f"atls-bootstrap-{uuid.uuid4().hex}"
     sources = [SEARCH / "tls" / filename for filename in ("ca.crt", "admin.crt", "admin.key")]
     sources.extend(SEARCH / "security" / f"{filename}.yml" for filename in atls_search.SECURITY_FILES)
@@ -2074,7 +2081,7 @@ def bootstrap_search(record: dict[str, object]) -> None:
             "--user=1000:1000", "--cap-drop=all", "--security-opt=no-new-privileges",
             "--memory=384m", "--env=JAVA_OPTS=-Xms32m -Xmx128m",
             *mounts, "--entrypoint=/usr/share/opensearch/plugins/opensearch-security/tools/securityadmin.sh",
-            IMAGES["opensearch"], "-h", "localhost", "-p", "9200", "-cn", "atls-simple", "-cd", "/bootstrap",
+            IMAGES["opensearch"], "-h", "localhost", "-p", "9200", "-cn", cluster_name, "-cd", "/bootstrap",
             "-cacert", "/admin/ca.crt", "-cert", "/admin/admin.crt", "-key", "/admin/admin.key",
         ], timeout=180)
     finally:
@@ -2141,7 +2148,7 @@ def activate_runtime(value: object) -> dict[str, object]:
                 os.chmod(ETC / name, 0o755)
             files = {"opensearch/opensearch.yml": (SEARCH / "opensearch.yml").read_text()}
             if listener_protocols(config):
-                for filename in ("envelope.yaml", "search-sink.yaml"):
+                for filename in ("envelope.yaml", "search-sink.yaml", "health-metrics.yaml"):
                     files[f"vector/{filename}"] = (VECTOR_ASSETS / filename).read_text().replace(
                         "max_size: 536870912", f'max_size: {budgets(config)["buffers"] * 4 // 5}')
                 for protocol in listener_protocols(config):

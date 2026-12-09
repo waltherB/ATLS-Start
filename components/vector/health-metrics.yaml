@@ -1,0 +1,26 @@
+sources:
+  atls_internal_metrics:
+    type: internal_metrics
+    scrape_interval_secs: 10
+transforms:
+  atls_unparsed:
+    type: filter
+    inputs:
+      - raw_envelope
+    condition: '.parse_status == "unparsed"'
+  atls_unparsed_metric:
+    type: log_to_metric
+    inputs:
+      - atls_unparsed
+    metrics:
+      - type: counter
+        field: parse_status
+        name: atls_unparsed_events_total
+sinks:
+  atls_health_metrics:
+    type: prometheus_exporter
+    inputs:
+      - atls_internal_metrics
+      - atls_unparsed_metric
+    address: 127.0.0.1:9598
+    flush_period_secs: 600

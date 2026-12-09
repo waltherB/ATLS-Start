@@ -1,4 +1,4 @@
-# ATLS Simple: portable log appliance
+# ATLS Start: portable log appliance
 
 Status: architecture and implementation plan with an ARM64 logging development
 preview; not customer-ready.

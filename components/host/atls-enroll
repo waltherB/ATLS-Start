@@ -29,7 +29,7 @@ normalize_cidr() {
         "$(((network >> 8) & 255))" "$((network & 255))" "$prefix"
 }
 
-printf '\nATLS Simple development enrollment\n'
+printf '\nATLS Start development enrollment\n'
 printf 'This creates atlsadmin. There is no shared/default password.\n'
 printf 'Cockpit uses your password; remote SSH requires your public key.\n\n'
 mapfile -t addresses < <(ip -o -4 address show scope global | awk '{print $4}')
@@ -89,7 +89,7 @@ awk '{print "127.0.0.1,localhost,::1 " $1 " " $2}' /etc/ssh/ssh_host_*_key.pub \
     > /etc/atls/cockpit/ssh_known_hosts
 chmod 0644 /etc/atls/cockpit/ssh_known_hosts
 openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 30 \
-    -subj /CN=ATLS-Simple \
+    -subj /CN=ATLS-Start \
     -addext "subjectAltName=IP:$management_ip,DNS:localhost" \
     -keyout "$work/cockpit.key" -out "$work/cockpit.cert"
 install -m 0644 "$work/cockpit.cert" /etc/atls/cockpit/ws-certs.d/50-atls.cert
@@ -146,7 +146,7 @@ install -d -m 0755 /etc/issue.d
 printf '\nATLS development: https://%s:9090/ (user atlsadmin)\n\n' "$management_ip" \
     > /etc/issue.d/atls.issue
 touch /etc/atls/console-enrolled
-systemctl --no-block start sshd.service atls-cockpit.service atls-certificates-renew.timer
+systemctl --no-block start sshd.service atls-cockpit.service atls-certificates-renew.timer atls-health.timer
 printf '\nEnrollment complete. Cockpit is starting: https://%s:9090/\n' "$management_ip"
 printf 'Username: atlsadmin; password: the one you just set.\n'
 printf 'Remote SSH: atlsadmin with your enrolled public key (not password).\n'

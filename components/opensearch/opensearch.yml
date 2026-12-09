@@ -1,5 +1,5 @@
 # Development backend template; not enabled in the appliance image.
-cluster.name: atls-simple
+cluster.name: atls-start
 node.name: atls-node
 network.host: 127.0.0.1
 http.port: 9200

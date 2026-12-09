@@ -106,7 +106,7 @@ run() {
 
 run container
 grep -q 'registry.redhat.io/rhel10/rhel-bootc@sha256:fb2022' "$tmp/calls"
-grep -q 'localhost/atls-simple-foundation:dev-arm64' "$tmp/calls"
+grep -q 'localhost/atls-start-foundation:dev-arm64' "$tmp/calls"
 grep -q -- '--build-arg ATLS_ENABLE_UNQUALIFIED_ARCHIVE=0' "$tmp/calls"
 
 : > "$tmp/calls"
@@ -120,7 +120,7 @@ fi
 : > "$tmp/calls"
 run qcow2
 grep -q 'registry.redhat.io/rhel10/bootc-image-builder@sha256:b6b139' "$tmp/calls"
-grep -q -- '--type qcow2 localhost/atls-simple-foundation:dev-arm64' "$tmp/calls"
+grep -q -- '--type qcow2 localhost/atls-start-foundation:dev-arm64' "$tmp/calls"
 grep -q -- 'image-builder.toml:/config.toml:ro' "$tmp/calls"
 if run qcow2; then
     echo "Expected existing output to be rejected" >&2

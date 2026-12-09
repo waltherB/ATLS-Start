@@ -31,7 +31,7 @@ set result_code [catch {
     expect {
         -timeout 15
         "login:" { error "Serial login stole the console during enrollment" }
-        "ATLS Simple development enrollment" { error "Enrollment unexpectedly restarted" }
+        "ATLS Start development enrollment" { error "Enrollment unexpectedly restarted" }
         timeout {}
         eof { error "VM exited while enrollment was waiting for input" }
     }

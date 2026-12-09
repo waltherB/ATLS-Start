@@ -4,6 +4,31 @@ body {
   margin: 2rem;
 }
 
+nav[aria-label="ATLS Start configuration"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 1.5rem 0;
+}
+
+nav[aria-label="ATLS Start configuration"] a {
+  border: 1px solid #777;
+  border-radius: 0.25rem;
+  padding: 0.4rem 0.65rem;
+  color: inherit;
+}
+
+nav[aria-label="ATLS Start configuration"] a[aria-current="page"] {
+  background: #174f84;
+  border-color: #174f84;
+  color: white;
+  font-weight: bold;
+}
+
+#health-alerts li, #health-history li {
+  margin: 0.8rem 0;
+}
+
 table {
   border-collapse: collapse;
   margin-top: 1rem;

@@ -3,10 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ATLS Simple</title>
+  <title>ATLS Start</title>
   <link rel="stylesheet" href="style.css">
   <script src="../base1/cockpit.js"></script>
   <script defer src="app.js"></script>
+  <script defer src="navigation.js"></script>
+  <script defer src="health.js"></script>
   <script defer src="setup.js"></script>
   <script defer src="search.js"></script>
   <script defer src="runtime.js"></script>
@@ -16,10 +18,33 @@
 </head>
 <body>
   <main>
-    <h1>ATLS Simple</h1>
+    <h1>ATLS Start</h1>
     <p>This is a development preview. Disk preparation is available only after explicit confirmation.
       Logging and optional services require separate, explicit activation.</p>
-    <section aria-labelledby="setup-heading">
+    <nav aria-label="ATLS Start configuration">
+      <a href="#overview" data-atls-link="overview">Health overview</a>
+      <a href="#storage" data-atls-link="storage">1. Storage</a>
+      <a href="#search" data-atls-link="search">2. Search</a>
+      <a href="#logging" data-atls-link="logging">3. Logging</a>
+      <a href="#dashboards" data-atls-link="dashboards">4. Dashboards &amp; certificates</a>
+      <a href="#archive" data-atls-link="archive">5. Local archive</a>
+      <a href="#advanced" data-atls-link="advanced">Advanced</a>
+    </nav>
+    <section data-atls-page="overview" aria-labelledby="health-heading">
+      <h2 id="health-heading">Health and alerts</h2>
+      <p>The appliance checks health approximately every minute. Alerts appear here and in the
+        system journal; external notifications and end-to-end probes are not configured.</p>
+      <button id="health-refresh" type="button">Refresh alerts</button>
+      <p id="health-status" role="status">Loading health status...</p>
+      <ul id="health-alerts" aria-label="Active alerts"></ul>
+      <details>
+        <summary>Recently recovered alerts</summary>
+        <ul id="health-history"></ul>
+      </details>
+      <p>Unparsed messages are preserved, not necessarily rejected. UDP losses before receipt
+        cannot be counted here. A healthy service is not proof of end-to-end delivery.</p>
+    </section>
+    <section data-atls-page="storage" aria-labelledby="setup-heading" hidden>
       <h2 id="setup-heading">Dedicated-disk setup</h2>
       <p>Review sizing, storage budgets, retention, and proposed listeners before provisioning.
         Preview is read-only. Preparing storage irreversibly initializes the selected empty dedicated disk.</p>
@@ -75,7 +100,7 @@
         </div>
       </section>
     </section>
-    <section aria-labelledby="search-heading">
+    <section data-atls-page="search" aria-labelledby="search-heading" hidden>
       <h2 id="search-heading">Secure search preparation</h2>
       <p>Prepare and verify the dedicated data disk first. This operation generates a private
         appliance CA, separate node/bootstrap/ingest certificates, and two local search accounts.
@@ -103,7 +128,7 @@
       </form>
       <p id="search-error" role="alert"></p>
     </section>
-    <section aria-labelledby="runtime-heading">
+    <section data-atls-page="logging" aria-labelledby="runtime-heading" hidden>
       <h2 id="runtime-heading">Activate logging</h2>
       <p>After preparing storage and secure search, this installs the saved configuration, local
         search accounts, rollover and retention policies, then starts the bundled services offline.
@@ -126,7 +151,7 @@
       </form>
       <p id="runtime-error" role="alert"></p>
     </section>
-    <section aria-labelledby="dashboards-heading">
+    <section data-atls-page="dashboards" aria-labelledby="dashboards-heading" hidden>
       <h2 id="dashboards-heading">OpenSearch Dashboards</h2>
       <p>Install bundled Dashboards 3.9.0 after logging is active. Installation explicitly opens
         public HTTPS on TCP 5601; enter a public DNS hostname with routing to this appliance.
@@ -147,7 +172,7 @@
       </form>
       <p id="dashboards-error" role="alert"></p>
     </section>
-    <section aria-labelledby="certificates-heading">
+    <section data-atls-page="dashboards" aria-labelledby="certificates-heading" hidden>
       <h2 id="certificates-heading">HTTPS certificates</h2>
       <p>Generated Cockpit and Dashboards certificates are valid for 30 days and renew automatically
         when fewer than seven days remain. Replacing a certificate with a customer certificate
@@ -172,7 +197,7 @@
       </form>
       <p id="certificates-error" role="alert"></p>
     </section>
-    <section aria-labelledby="archive-heading">
+    <section data-atls-page="archive" aria-labelledby="archive-heading" hidden>
       <h2 id="archive-heading">Local archive storage</h2>
       <p>Inspect the prepared data disk's unallocated capacity before installing a local S3 archive.
         The preview is read-only and preserves the profile's headroom.</p>
@@ -232,7 +257,7 @@
       <p id="archive-replay-status" role="status"></p>
       <p id="archive-replay-error" role="alert"></p>
     </section>
-    <section aria-labelledby="forensics-heading">
+    <section data-atls-page="advanced" aria-labelledby="forensics-heading" hidden>
       <h2 id="forensics-heading">Forensic destination preparation</h2>
       <p>Verify and save a dedicated HTTPS S3 destination with versioning and a 30-day
         COMPLIANCE Object Lock default. This check is read-only and does not change the bucket.
@@ -261,14 +286,16 @@
       </form>
       <p id="forensics-error" role="alert"></p>
     </section>
-    <h2>Service status</h2>
-    <p>Active means systemd reports the service is active; it does not confirm application health.</p>
-    <button id="refresh" type="button">Refresh</button>
-    <table>
-      <thead><tr><th scope="col">Service</th><th scope="col">Status</th></tr></thead>
-      <tbody id="services"></tbody>
-    </table>
-    <p id="refresh-error" role="alert"></p>
+    <section data-atls-page="overview" aria-labelledby="services-heading">
+      <h2 id="services-heading">Service status</h2>
+      <p>Active means systemd reports the service is active; it does not confirm application health.</p>
+      <button id="refresh" type="button">Refresh services</button>
+      <table>
+        <thead><tr><th scope="col">Service</th><th scope="col">Status</th></tr></thead>
+        <tbody id="services"></tbody>
+      </table>
+      <p id="refresh-error" role="alert"></p>
+    </section>
   </main>
 </body>
 </html>

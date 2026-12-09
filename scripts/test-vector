@@ -23,6 +23,9 @@ run_vector() {
         "$image" "$@"
 }
 
+run_vector validate --no-environment /component/envelope.yaml /component/health-metrics.yaml \
+    /component/search-sink.yaml /component/syslog-tcp.yaml /component/syslog-udp.yaml \
+    /component/archive-sink.yaml
 run_vector test /component/envelope.yaml /tests/stdin.yaml /tests/test-pipeline.yaml
 
 output=$(printf 'invalid:\377\n' | run_vector \
