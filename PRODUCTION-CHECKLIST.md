@@ -5,10 +5,47 @@ Complete it using a named release candidate and record the test results,
 environment, date, and any approved exceptions for each item.
 Do not use the development preview for customer data.
 
+## Proposed pilot targets
+
+- VMware on AMD64: installer ISO, small profile, 80 GB OS disk.
+- KVM on ARM64: QCOW2, small profile, 80 GB OS disk.
+- Broad Cisco support and Linux sources using journald and syslog-ng, 30-day
+  retention, and two users. Specific Cisco platforms and TLS capabilities are
+  not yet known. Log volume and peak rate are not yet known, so capacity and
+  retention are not guaranteed.
+- Interfaces exposed only to the customer network, with both TLS and plaintext
+  syslog; online installation is acceptable. Allowed senders, TLS certificate
+  provisioning, and client-authentication requirements still need agreement.
+- Central backup software is planned; backup scope, recovery objectives,
+  restore procedure, and alert destination are undecided.
+
+These are proposed requirements, not tested or approved deployment targets.
+The data disk is separate from the OS disk; size it from the storage preview
+and measured workload. TLS syslog is not yet installed in the appliance. A
+VMware environment is available; confirm an AMD64 target for the ISO test. The
+available local Mac is ARM64; its QEMU tests do not qualify AMD64 VMware or
+ARM64 KVM. An ARM64 KVM test target remains to be identified.
+
+### Preliminary evidence
+
+- 2026-12-10: the build-wrapper regression tests passed on macOS ARM64 for
+  source commit `92cb3ea`. This does not build or validate an installer.
+- 2026-12-10: the isolated ARM64 Vector TLS framing and certificate-rejection
+  tests passed on the Linux build host for source commit `92cb3ea`. They do not
+  demonstrate an installed TLS listener or qualify either pilot target.
+- 2026-12-10: the ARM64 QCOW2 GPT has a root partition of exactly 80 GiB and
+  an 81.5 GiB virtual disk. Builder manifests generated with 8 GiB and 80 GiB
+  settings produced different root sizes despite both reporting
+  `customizations.filesystem: not supported`. This does not resolve the warning
+  or qualify AMD64 or ISO sizing.
+- 2026-12-10: an ARM64 ISO manifest included an Anaconda `clearpart` setting
+  for all partitions. The selected-disk behavior has not been tested; do not
+  boot an installer on a system containing valuable disks.
+
 ## Version 1 scope and acceptance criteria
 
-- [ ] Agree the supported ARM64 hardware or hypervisor, image format, network
-  topology, storage, and offline-installation requirements.
+- [ ] Agree the supported AMD64 and ARM64 hardware or hypervisors, image
+  format, network topology, storage, and offline-installation requirements.
 - [ ] Confirm version 1 includes local accounts, Cisco and Linux syslog,
   OpenSearch, Dashboards, and the local operational archive. Defer Keycloak,
   AD federation, and forensic protection to version 2.

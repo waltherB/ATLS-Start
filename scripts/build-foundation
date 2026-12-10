@@ -96,6 +96,9 @@ mkdir -- "$output" || fail "output directory already exists or cannot be created
 
 printf 'Building a development-only %s image in %s\n' "$kind" "$output"
 printf 'Console enrollment enables development SSH/Cockpit access, not logging services.\n'
+if [[ $kind == iso ]]; then
+    printf 'WARNING: The installer may erase data on attached disks. Test only with disposable disks; do not attach disks containing valuable data.\n' >&2
+fi
 config="$project_dir/image-builder.toml"
 if [[ $arch == amd64 ]]; then
     config="$project_dir/image-builder-amd64.toml"

@@ -157,6 +157,7 @@ if run iso; then
     echo "Expected a missing artifact to fail the wrapper" >&2
     exit 1
 fi
+grep -q 'installer may erase data on attached disks' "$tmp/stderr"
 unset TEST_NO_ARTIFACT
 
 export TEST_ARCH=unsupported

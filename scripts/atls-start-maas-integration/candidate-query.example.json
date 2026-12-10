@@ -1,0 +1,10 @@
+{
+  "bool": {
+    "should": [
+      {"terms": {"severity": ["emerg", "alert", "crit", "err"]}},
+      {"terms": {"event.action": ["login-failed", "configuration-change", "acl-deny"]}},
+      {"range": {"severity_code": {"lte": 3}}}
+    ],
+    "minimum_should_match": 1
+  }
+}

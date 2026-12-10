@@ -153,10 +153,11 @@ The QCOW2 is written to
 This image enables the unqualified archive installer and ingestion workflow for
 disposable testing only; it is not customer-ready. The normal build remains
 disabled by default, and this opt-in does not mark the feature qualified.
-Remove or move only the specific unwanted directory before retrying. ISO is an
-installer and can modify a target disk; never boot an unreviewed installer on a
-machine with important data. A successful build alone does not prove that the
-image boots, installs offline, or is supported on a particular hypervisor.
+Remove or move only the specific unwanted directory before retrying. The ISO
+installer may erase data on attached disks. Test it only with disposable disks;
+do not attach disks containing valuable data. A successful build alone does not
+prove that the image boots, installs offline, or is supported on a particular
+hypervisor.
 
 ## Testing development previews
 

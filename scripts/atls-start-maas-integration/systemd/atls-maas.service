@@ -1,0 +1,39 @@
+[Unit]
+Description=ATLS Simple Atea MaaS enrichment worker
+Documentation=file:/var/lib/atls-maas/README.md
+Wants=network-online.target
+After=network-online.target atls-runtime.service
+ConditionPathExists=/etc/atls-maas/maas.env
+
+[Service]
+Type=simple
+User=atls-maas
+Group=atls-maas
+EnvironmentFile=/etc/atls-maas/maas.env
+ExecStartPre=/var/lib/atls-maas/atls_maas_worker.py doctor
+ExecStart=/var/lib/atls-maas/atls_maas_worker.py run
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=60
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths=/etc/atls-maas /var/lib/atls-maas
+
+[Install]
+WantedBy=multi-user.target
