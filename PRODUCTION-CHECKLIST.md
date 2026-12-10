@@ -41,6 +41,63 @@ ARM64 KVM. An ARM64 KVM test target remains to be identified.
 - 2026-12-10: an ARM64 ISO manifest included an Anaconda `clearpart` setting
   for all partitions. The selected-disk behavior has not been tested; do not
   boot an installer on a system containing valuable disks.
+- 2026-12-10: an AMD64 development foundation built from the `92cb3ea`
+  application snapshot with archive test mode disabled. All 48 checked
+  application files matched the snapshot, and the health timer was enabled.
+  The build required host networking after the default Podman bridge failed DNS;
+  this is not installer or VMware qualification.
+- The resulting AMD64 ISO contains `clearpart --all` and automatic
+  partitioning without a specified disk. It can erase all accessible disks;
+  safe installation-disk selection and disposable multi-disk testing are
+  required before customer deployment.
+- 2026-12-10: the AMD64 ISO's kernel and initramfs reached the Anaconda
+  installer in an emulated, diskless, offline QEMU VM. This bypassed the ISO's
+  firmware boot path and did not install the OS or test VMware.
+- 2026-12-10: an experimental interactive AMD64 installer built on the supplied
+  RHEL VMware host omitted `clearpart` and `autopart`. In an emulated VM it
+  stopped at disk selection and two disposable disks remained unchanged up to
+  that point. However, Anaconda preselected both disks; interactive mode alone
+  is not a safe installation-disk guard. No installation was attempted, and
+  VMware boot and actual target-disk isolation remain untested.
+- 2026-12-10: a revised experimental Kickstart, supplied separately to the
+  installer in an emulated QEMU VM, reached disk selection with one disposable
+  disk. With two disposable disks it stopped during pre-installation, reported
+  the one-disk requirement, and both disk SHA-256 hashes were unchanged. The
+  first prototype incorrectly counted Anaconda's zram device as a disk; the
+  revised experiment excludes that RAM device. The revised Kickstart also
+  completed an interactive installation of an older foundation to a disposable
+  80 GiB disk, but its first boot entered emergency mode after the default
+  interactive partitioning created a separate `/home` filesystem that failed
+  to mount. A bootc-compatible partitioning workflow must be qualified. This
+  is not a release image, does not test the ISO boot path or VMware, and does
+  not qualify installation.
+- A follow-up experimental Kickstart showed the detected disk and required the
+  operator to type `ERASE` before automatic partitioning. Cancelling stopped the
+  installer and left the disposable test disk's SHA-256 unchanged. Confirming
+  installed the older foundation with no separate `/home`; on first boot the
+  enrollment service started. Full enrollment remains unverified. The
+  corresponding source configuration is experimental and not qualified.
+- 2026-12-10: the generated AMD64 test ISO's Kickstart was tested in QEMU
+  using direct kernel boot. Zero and multiple disks were rejected; cancelling
+  preserved both disposable disks; confirming began partitioning the selected
+  disposable disk. In a separate emulated BIOS boot, the erase prompt appeared
+  and cancellation preserved the disk, but the VGA console showed a traceback
+  without the cancellation message. A revised Kickstart tested via direct
+  kernel boot displayed the cancellation message on VGA; Anaconda still prints
+  a traceback afterward. These tests do not qualify VMware, full enrollment,
+  or a customer image.
+- The rebuilt AMD64 development ISO emitted a `grub2-probe` canonical-path
+  error during image building, even though the builder reported success. Its
+  significance must be resolved during release qualification.
+- The rebuilt AMD64 test ISO completed an installation to an 80 GiB disk under
+  emulated UEFI QEMU. On first boot with a separate 1 GiB disposable disk
+  attached, console enrollment with default network settings and no SSH key
+  completed, console login succeeded, and the Cockpit service reported active.
+  `lsblk` showed the second disk and a 73.5 GiB root partition; the second
+  disk's SHA-256 remained unchanged after shutdown. Boot messages interleaved
+  with enrollment prompts, and an SELinux cgroup mount warning appeared.
+  Browser access, SSH-key enrollment, data storage preparation and real
+  capacity were not tested. This is not VMware or customer qualification.
 
 ## Version 1 scope and acceptance criteria
 
@@ -65,6 +122,9 @@ ARM64 KVM. An ARM64 KVM test target remains to be identified.
   registry or internet access. Complete console enrollment, storage preparation,
   search setup, ingestion, archive installation, and Dashboards through the
   intended operator workflow.
+- [ ] Enforce and test the installer rule requiring only the OS disk to be
+  attached. Test zero, one, multiple, removable and unsupported disks, and
+  confirm the separate data disk can be attached safely after installation.
 - [ ] Verify the actual OS filesystem size and resolve or explain the image
   builder warning that `customizations.filesystem` is unsupported.
 - [ ] Validate the small profile's CPU, memory, OS disk, data disk, and storage

@@ -153,17 +153,38 @@ The QCOW2 is written to
 This image enables the unqualified archive installer and ingestion workflow for
 disposable testing only; it is not customer-ready. The normal build remains
 disabled by default, and this opt-in does not mark the feature qualified.
-Remove or move only the specific unwanted directory before retrying. The ISO
-installer may erase data on attached disks. Test it only with disposable disks;
-do not attach disks containing valuable data. A successful build alone does not
-prove that the image boots, installs offline, or is supported on a particular
-hypervisor.
+Remove or move only the specific unwanted directory before retrying. The AMD64
+ISO installer is experimental and can erase the selected OS disk. Test only with
+disposable disks; never attach disks containing valuable data. Attach exactly one
+non-removable writable OS disk during installation. The installer shows its
+identity and requires `ERASE` before partitioning; attach the data disk only
+after installation. Do not attach, detach, or replace disks while the installer
+is running. Cancellation or a failed guard displays a message followed by an
+Anaconda traceback; restart the installer to retry. USB installer media and
+removable OS disks are not supported by this guard. ARM64 ISO builds are disabled
+until a safe installer is qualified; use QCOW2 instead. Previously built ISOs do
+not have this guard and can erase all accessible disks. A successful build alone
+does not prove that an image boots, installs offline, or is supported on a
+particular hypervisor.
+
+On a host with QEMU, `qemu-img`, `expect`, and `bsdtar`, the experimental
+AMD64 ISO's guard can be checked with automatically created disposable VM
+disks. The confirmation test intentionally partitions one of those disks:
+
+```bash
+expect tests/installer-guard.exp /path/to/install.iso RHEL-10-3-BaseOS-x86_64
+```
+
+Use the ISO's actual volume label if different. This boots its kernel directly;
+it does not test firmware boot, complete installation, or VMware.
 
 ## Testing development previews
 
 AMD64 builds are experimental and not yet qualified in VMware. Use an AMD64 UEFI
-VM with 4 vCPUs, 16 GiB RAM and an empty separate data disk of at least 1.1 TB
-for the small profile; thin provisioning is suitable for testing. The initial
+VM with 4 vCPUs, 16 GiB RAM and an empty separate data disk for the small
+profile; thin provisioning is suitable for testing. A 1.1 TB disk proved too
+small for one archive test; 1.5 TB worked, but is not a guaranteed minimum.
+Size the disk using the storage preview. The initial
 enrollment prompts appear on the graphical VM console. The development image is
 `output/logging-preview-amd64-v1/atls-simple-amd64-logging-preview.qcow2`;
 its matching `.vmdk` is stream-optimized for import or conversion into VMware's

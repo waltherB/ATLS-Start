@@ -1,0 +1,63 @@
+[customizations.kernel]
+append = "console=ttyS0,115200n8 console=tty0"
+
+[[customizations.filesystem]]
+mountpoint = "/"
+minsize = "80 GiB"
+
+[customizations.installer.modules]
+disable = ["org.fedoraproject.Anaconda.Modules.Users"]
+
+[customizations.installer.kickstart]
+contents = '''
+text
+rootpw --lock
+%pre --interpreter=/bin/bash --erroronfail --log=/tmp/atls-disk-guard.log
+set -eu
+abort() {
+    printf 'ATLS installer: %s\n' "$1" >&2
+    if [[ -t 3 ]]; then
+        printf 'ATLS installer: %s\n' "$1" >&3
+    elif [[ -c /dev/console ]]; then
+        printf 'ATLS installer: %s\n' "$1" > /dev/console
+    fi
+    exit 1
+}
+exec 3<>/dev/tty || abort "A local interactive console is required."
+udevadm settle || abort "Unable to enumerate storage."
+inventory=$(lsblk --nodeps --noheadings --list --paths --output NAME,TYPE,RO,RM) || abort "Unable to inspect storage."
+disk=""
+count=0
+while read -r device type readonly removable extra; do
+    [[ -n "$device" ]] || continue
+    [[ -z "$extra" && "$device" =~ ^/dev/[a-zA-Z0-9._-]+$ && -b "$device" ]] || abort "Unexpected storage device."
+    name=${device#/dev/}
+    if [[ "$name" =~ ^zram[0-9]+$ && -d "/sys/devices/virtual/block/$name" ]]; then
+        continue
+    fi
+    case "$type" in
+        rom|loop) continue ;;
+        disk) ;;
+        *) abort "Unsupported storage device $device ($type)." ;;
+    esac
+    [[ "$readonly" == 0 && "$removable" == 0 ]] || abort "Unsupported read-only or removable disk $device."
+    disk=$name
+    count=$((count + 1))
+done <<< "$inventory"
+[[ "$count" == 1 ]] || abort "Exactly one OS disk must be attached; disconnect all data disks before installation."
+details=$(lsblk --nodeps --noheadings --list --paths --output NAME,SIZE,MODEL,SERIAL "/dev/$disk") || abort "Unable to identify the OS disk."
+diskseq=$(cat "/sys/block/$disk/diskseq") || abort "Unable to verify the OS disk identity."
+[[ "$diskseq" =~ ^[0-9]+$ ]] || abort "Invalid OS disk identity."
+printf '\nATLS installer: the following disk will be completely erased:\n%s\n' "$details" >&3
+printf 'Type ERASE to continue, or anything else to cancel: ' >&3
+IFS= read -r confirmation <&3 || abort "No erase confirmation was received."
+[[ "$confirmation" == ERASE ]] || abort "Installation cancelled; disk was not erased."
+udevadm settle || abort "Unable to recheck storage."
+new_inventory=$(lsblk --nodeps --noheadings --list --paths --output NAME,TYPE,RO,RM) || abort "Unable to recheck storage."
+new_details=$(lsblk --nodeps --noheadings --list --paths --output NAME,SIZE,MODEL,SERIAL "/dev/$disk") || abort "Unable to recheck the OS disk."
+new_diskseq=$(cat "/sys/block/$disk/diskseq") || abort "Unable to recheck the OS disk identity."
+[[ "$inventory" == "$new_inventory" && "$details" == "$new_details" && "$diskseq" == "$new_diskseq" ]] || abort "Storage changed; restart installation."
+printf 'ignoredisk --only-use=%s\nclearpart --all --initlabel --drives=%s\nautopart --nohome --type=plain --fstype=xfs\n' "$disk" "$disk" > /tmp/atls-target.ks
+%end
+%include /tmp/atls-target.ks
+'''

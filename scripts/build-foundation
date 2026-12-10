@@ -83,6 +83,8 @@ fi
 
 [[ $(uname -s) == Linux ]] || fail "disk builds must run on a native Linux host"
 [[ $(id -u) == 0 ]] || fail "disk builds require rootful Podman; rerun as root"
+[[ $kind != iso || $arch == amd64 ]] || fail \
+    "ARM64 ISO builds are disabled until a safe installer is qualified; use QCOW2"
 podman image exists "$image" || fail "build the foundation container using rootful Podman first"
 graph_root=$(podman info --format '{{.Store.GraphRoot}}') || fail "cannot determine Podman storage"
 [[ -d $graph_root && $graph_root != *:* ]] || fail "unsupported Podman storage path"
@@ -97,11 +99,14 @@ mkdir -- "$output" || fail "output directory already exists or cannot be created
 printf 'Building a development-only %s image in %s\n' "$kind" "$output"
 printf 'Console enrollment enables development SSH/Cockpit access, not logging services.\n'
 if [[ $kind == iso ]]; then
-    printf 'WARNING: The installer may erase data on attached disks. Test only with disposable disks; do not attach disks containing valuable data.\n' >&2
+    printf 'WARNING: The experimental installer erases the confirmed OS disk. Test only with disposable disks; do not attach disks containing valuable data.\n' >&2
 fi
 config="$project_dir/image-builder.toml"
 if [[ $arch == amd64 ]]; then
     config="$project_dir/image-builder-amd64.toml"
+fi
+if [[ $kind == iso ]]; then
+    config="$project_dir/image-builder-amd64-iso.toml"
 fi
 podman run --rm --privileged --security-opt label=type:unconfined_t \
     --volume "$output:/output" \

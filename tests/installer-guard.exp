@@ -1,0 +1,112 @@
+#!/usr/bin/expect -f
+if {[llength $argv] != 2} {
+    puts stderr "Usage: expect tests/installer-guard.exp installer.iso iso-volume-label"
+    exit 2
+}
+set iso [file normalize [lindex $argv 0]]
+set label [lindex $argv 1]
+if {![file isfile $iso] || ![regexp {^[A-Za-z0-9._-]+$} $label] || [string first "," $iso] >= 0} {
+    puts stderr "Provide an existing ISO without a comma in its path and a simple volume label."
+    exit 2
+}
+set timeout 600
+set work [exec mktemp -d]
+set kernel "$work/vmlinuz"
+set initrd "$work/initrd.img"
+set disk_a "$work/disk-a.raw"
+set disk_b "$work/disk-b.raw"
+set before_a "$work/before-a.raw"
+set before_b "$work/before-b.raw"
+set qemu_pid ""
+log_user 0
+
+proc run_guard_test {scenario disks} {
+    global iso label kernel initrd qemu_pid
+    set command [list qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 4096 -smp 4 \
+        -display none -serial stdio -monitor none -no-reboot \
+        -kernel $kernel -initrd $initrd \
+        -append "inst.stage2=hd:LABEL=$label inst.ks=hd:LABEL=$label:/osbuild.ks console=ttyS0,115200n8 inst.text" \
+        -drive "file=$iso,media=cdrom,readonly=on" -nic none]
+    foreach disk $disks {
+        lappend command -drive "file=$disk,if=virtio,format=raw"
+    }
+    spawn -noecho {*}$command
+    set qemu_pid [exp_pid]
+    set failed [catch {
+        if {$scenario eq "cancel" || $scenario eq "confirm"} {
+            expect {
+                -re {Type ERASE to continue} {}
+                timeout { error "Timed out waiting for disk confirmation" }
+                eof { error "Installer exited before disk confirmation" }
+            }
+            if {$scenario eq "cancel"} {
+                send -- "CANCEL\r"
+                expect {
+                    -re {Installation cancelled; disk was not erased} {}
+                    timeout { error "Timed out waiting for cancellation" }
+                    eof { error "Installer exited without reporting cancellation" }
+                }
+            } else {
+                send -- "ERASE\r"
+                expect {
+                    -re {Creating disklabel on /dev/vda} {}
+                    timeout { error "Timed out waiting for confirmed partitioning" }
+                    eof { error "Installer exited before confirmed partitioning" }
+                }
+            }
+        } else {
+            expect {
+                -re {Exactly one OS disk must be attached} {}
+                -re {Type ERASE to continue} { error "Installer requested confirmation with $scenario disks" }
+                timeout { error "Timed out waiting for $scenario-disk refusal" }
+                eof { error "Installer exited without reporting $scenario-disk refusal" }
+            }
+        }
+    } result options]
+    catch {exec kill -TERM $qemu_pid}
+    catch {close}
+    catch {wait}
+    set qemu_pid ""
+    if {$failed} {
+        return -options $options $result
+    }
+    puts "Passed installer guard: $scenario"
+}
+
+set failed [catch {
+    exec bsdtar -xOf $iso images/pxeboot/vmlinuz > $kernel
+    exec bsdtar -xOf $iso images/pxeboot/initrd.img > $initrd
+    foreach disk [list $disk_a $disk_b] {
+        exec qemu-img create -q -f raw $disk 64M
+        set file [open $disk {WRONLY}]
+        seek $file 512
+        puts -nonewline $file "ATLS disposable disk $disk"
+        close $file
+    }
+    file copy $disk_a $before_a
+    file copy $disk_b $before_b
+    run_guard_test zero {}
+    run_guard_test multiple [list $disk_a $disk_b]
+    exec cmp $disk_a $before_a
+    exec cmp $disk_b $before_b
+    run_guard_test cancel [list $disk_a]
+    exec cmp $disk_a $before_a
+    exec cmp $disk_b $before_b
+    exec qemu-img resize -q -f raw $disk_a 80G
+    run_guard_test confirm [list $disk_a]
+    exec cmp $disk_b $before_b
+} result]
+if {$qemu_pid ne ""} {
+    catch {exec kill -TERM $qemu_pid}
+    catch {close}
+    catch {wait}
+}
+foreach path [list $kernel $initrd $disk_a $disk_b $before_a $before_b] {
+    if {[file exists $path]} { file delete $path }
+}
+file delete $work
+if {$failed} {
+    puts stderr $result
+    exit 1
+}
+puts "Installer guard tests passed; refusal and cancellation preserved both disks."

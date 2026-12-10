@@ -8,6 +8,7 @@ cleanup() {
         "$tmp/project/scripts/build-foundation" "$tmp/project/Containerfile" \
         "$tmp/project/image-builder.toml" \
         "$tmp/project/image-builder-amd64.toml" \
+        "$tmp/project/image-builder-amd64-iso.toml" \
         "$tmp/project/.cache/images/cockpit-arm64.oci" \
         "$tmp/project/.cache/images/opensearch-arm64.oci" \
         "$tmp/project/.cache/images/vector-arm64.oci" \
@@ -30,6 +31,7 @@ cleanup() {
     rmdir "$tmp/project/output/amd64-qcow2" 2>/dev/null || true
     rmdir "$tmp/project/output/arm64-vmdk" 2>/dev/null || true
     rmdir "$tmp/project/output/arm64-iso" 2>/dev/null || true
+    rmdir "$tmp/project/output/amd64-iso" 2>/dev/null || true
     rmdir "$tmp/project/.cache/images" "$tmp/project/.cache/s3-wheels" "$tmp/project/.cache"
     rmdir "$tmp/project/output" 2>/dev/null || true
     rmdir "$tmp/project/scripts" "$tmp/project" "$tmp/bin" "$tmp"
@@ -41,6 +43,7 @@ cp "$project_dir/scripts/build-foundation" "$tmp/project/scripts/"
 cp "$project_dir/Containerfile" "$tmp/project/"
 cp "$project_dir/image-builder.toml" "$tmp/project/"
 cp "$project_dir/image-builder-amd64.toml" "$tmp/project/"
+cp "$project_dir/image-builder-amd64-iso.toml" "$tmp/project/"
 
 cat > "$tmp/bin/podman" <<'EOF'
 #!/usr/bin/env bash
@@ -153,12 +156,20 @@ if run vmdk; then
 fi
 unset TEST_RUN_FAIL
 export TEST_NO_ARTIFACT=yes
+export TEST_ARCH=amd64
 if run iso; then
     echo "Expected a missing artifact to fail the wrapper" >&2
     exit 1
 fi
-grep -q 'installer may erase data on attached disks' "$tmp/stderr"
+grep -q 'experimental installer erases the confirmed OS disk' "$tmp/stderr"
+grep -q -- 'image-builder-amd64-iso.toml:/config.toml:ro' "$tmp/calls"
 unset TEST_NO_ARTIFACT
+export TEST_ARCH=arm64
+if run iso; then
+    echo "Expected unguarded ARM64 ISO builds to be rejected" >&2
+    exit 1
+fi
+grep -q 'ARM64 ISO builds are disabled' "$tmp/stderr"
 
 export TEST_ARCH=unsupported
 if run container; then
@@ -175,7 +186,7 @@ if run iso; then
     echo "Expected non-root disk build to be rejected" >&2
     exit 1
 fi
-export TEST_UID=0 TEST_IMAGE_EXISTS=no
+export TEST_ARCH=amd64 TEST_UID=0 TEST_IMAGE_EXISTS=no
 if run iso; then
     echo "Expected missing foundation image to be rejected" >&2
     exit 1

@@ -29,6 +29,14 @@ normalize_cidr() {
         "$(((network >> 8) & 255))" "$((network & 255))" "$prefix"
 }
 
+ask() {  # ask <varname> <prompt>   ; prints prompt via printf, then reads
+    local reply
+    printf '%s' "$2"
+    read -r reply
+    printf -v "$1" '%s' "$reply"
+}
+
+printf '\n\n'
 printf '\nATLS Start development enrollment\n'
 printf 'This creates atlsadmin. There is no shared/default password.\n'
 printf 'Cockpit uses your password; remote SSH requires your public key.\n\n'
@@ -37,10 +45,11 @@ if [[ ${#addresses[@]} == 0 ]]; then
     echo "No IPv4 address is available. Connect the VM to a DHCP network and reboot." >&2
     exit 1
 fi
+printf '\n\n'
 printf 'Available management addresses:\n'
 printf '  %s\n' "${addresses[@]}"
 while true; do
-    read -r -p "Management IPv4 address [${addresses[0]%/*}]: " management_ip
+    ask management_ip "Management IPv4 address [${addresses[0]%/*}]: "
     management_ip=${management_ip:-${addresses[0]%/*}}
     assigned=""
     for address in "${addresses[@]}"; do
@@ -50,15 +59,17 @@ while true; do
     echo "Choose one of the assigned addresses above." >&2
 done
 default_cidr=$(normalize_cidr "$assigned")
+printf '\n\n'
 while true; do
-    read -r -p "Trusted management IPv4 network [$default_cidr]: " cidr
+    ask cidr "Trusted management IPv4 network [$default_cidr]: "
     if management_cidr=$(normalize_cidr "${cidr:-$default_cidr}"); then break; fi
     echo "Enter an IPv4 CIDR such as 192.168.64.0/24." >&2
 done
+printf '\n\n'
 printf '\nOnly this network may reach SSH and Cockpit on %s.\n' "$management_ip"
 printf 'Paste your SSH public key on one line (Enter skips remote SSH access).\n'
 while true; do
-    read -r -p 'SSH public key: ' public_key
+    ask public_key 'SSH public key (Enter skips remote SSH access): '
     [[ -z $public_key ]] && break
     printf '%s\n' "$public_key" >"$work/authorized_keys"
     if [[ $public_key =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))[[:space:]] ]] &&
@@ -68,6 +79,7 @@ done
 if ! getent passwd atlsadmin >/dev/null; then
     useradd --create-home --groups wheel --shell /bin/bash atlsadmin
 fi
+printf '\n\n'
 printf '\nSet the atlsadmin password for console, sudo, and Cockpit.\n'
 until passwd atlsadmin; do
     echo "Password setup failed; try again or reboot to retry enrollment." >&2
