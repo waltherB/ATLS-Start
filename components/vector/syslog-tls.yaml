@@ -1,4 +1,4 @@
-# Development LF-framed template; not enabled in the image.
+# LF-framed mutual TLS; setup substitutes the assigned ingest address.
 sources:
   syslog_tls:
     type: socket

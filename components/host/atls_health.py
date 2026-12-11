@@ -148,7 +148,7 @@ class Collector:
                        "Ingest is stopped while the archive is being installed.",
                        "Check archive installation status before attempting recovery.")
             return
-        if setup.listener_protocols(config):
+        if setup.listener_endpoints(config):
             self.check("ingest", lambda: self.check_ingest(config, record))
         if archive is not None:
             self.check("archive", self.check_archive)
@@ -223,11 +223,11 @@ class Collector:
                            "Inspect atls-vector.service and the configured listeners.")
             self.failed.add("ingest")
             return
-        for protocol in setup.listener_protocols(config):
+        for address, port, protocol in setup.listener_endpoints(config):
             addresses = setup.command(["/usr/sbin/ss", "--no-header", "--listening", "--numeric",
                                        f"--{protocol}"], timeout=10).split()
-            if f'{config["ingest_address"]}:514' not in addresses:
-                self.alert(f"ingest.listener.{protocol}", "critical", f"{protocol.upper()} listener is not bound",
+            if f"{address}:{port}" not in addresses:
+                self.alert(f"ingest.listener.{protocol}.{port}", "critical", f"{protocol.upper()} {port} listener is not bound",
                            "The configured syslog listener is not present.",
                            "Inspect Vector logs and the ingest address.")
         files = setup.mapping(record.get("files"), "Runtime manifest")
@@ -262,7 +262,7 @@ class Collector:
                 kind = "unparsed"
             elif name == "vector_component_errors_total" and component in ("search", "archive"):
                 kind = f"{component}-errors"
-            elif name == "vector_component_errors_total" and component in ("syslog_tcp", "syslog_udp"):
+            elif name == "vector_component_errors_total" and component in ("syslog_tcp", "syslog_udp", "syslog_tls"):
                 kind = f"{component}-receiver-errors"
             elif name == "vector_component_discarded_events_total" and component not in ("atls_health_metrics", "atls_internal_metrics"):
                 kind = f"{component or 'unknown'}-discarded"
@@ -351,6 +351,10 @@ class Collector:
             record = setup.archive_service_record()
             if record and record.get("phase") == "ready":
                 files.append(("archive", setup.ARCHIVE_PRIVATE / "certificate.pem", False))
+        tls = setup.syslog_tls_record()
+        if tls and tls.get("phase") == "ready":
+            files.extend((f"syslog-{name}", setup.SYSLOG_TLS_PRIVATE / filename, False)
+                         for name, filename in (("server", "server.crt"), ("client-ca", "syslog-ca.crt")))
         for name, path, generated in files:
             try:
                 days = setup.certificate_details(path)["days_remaining"]

@@ -92,9 +92,10 @@ not customer-release qualification.
 
 The installed TCP/UDP-to-search pipeline has disposable-VM ingest, outage/replay,
 offline reboot and missing-disk qualification with SELinux enforcing. Separate
-isolated tests exercise TLS ingest and accelerated scheduled retention.
-TLS ingest configuration and forensic storage are not installed runtime
-features. Dashboards is an optional, explicitly installed service; its setup
+isolated tests exercise TLS framing/certificate rejection and accelerated scheduled retention.
+Mutual TLS syslog can be configured after logging activation on the Logging page;
+see the TLS section below. Forensic storage is deferred to version 2.
+Dashboards is an optional, explicitly installed service; its setup
 requires a public DNS hostname and opens HTTPS on TCP 5601 to all internet
 addresses. Public DNS/routing and network controls are deployment prerequisites.
 Generated Cockpit and Dashboards certificates are self-signed, valid for 30 days,
@@ -955,6 +956,63 @@ The test is not a production security, TLS, durability, or retention check.
 
 ### TLS syslog qualification
 
+#### Installed appliance configuration
+
+After storage/search preparation and logging activation, open **Logging > Mutual
+TLS syslog** in Cockpit. Both plaintext listeners may remain disabled. Enter an
+assigned, non-loopback ingest IPv4 address and the allowed sender IPv4 CIDR, then
+import:
+
+- A server certificate PEM/full chain covering the ingest IP in its SAN.
+- Its matching, unencrypted private key.
+- One trusted root CA certificate (`CA:TRUE`), never the CA private key. The server
+  chain and sender client certificates must chain to this CA.
+
+Type `CONFIGURE TLS SYSLOG` to apply. Certificates must have at least seven days
+remaining. The helper validates material before stopping ingest, stores private
+files root-only, mounts Podman secrets in Vector, and opens source/destination-
+restricted TCP 6514 rules in the runtime and permanent firewall. It adds TLS
+events to the existing raw-envelope/search pipeline and the local archive when
+installed. Plaintext listeners, management access, search data and retention are
+not reconfigured.
+
+Senders must verify the server certificate/IP and present a trusted client
+certificate with client-auth usage. The bundled receiver uses TLS 1.2 and
+LF-delimited messages; forced TLS 1.3 connections are currently rejected.
+TCP receipt is not a durable application acknowledgement; configure
+sender-side queues and retries. The existing 65,536-byte framing limit applies.
+
+Use the same form to replace certificates or change the TLS address/sender CIDR.
+This briefly stops all Vector ingest; senders must retry. Replacement removes
+the previous TLS firewall rule before installing the new one. Imported
+certificates are not automatically renewed: health checks alert on server/CA
+expiry. Runtime startup verifies the journal, file hashes, secret-mount override,
+certificate validity and listener binding. Disk preservation and missing-storage
+guards also stop TLS ingest. A failed/interrupted change fails closed and needs
+administrator recovery inspection; do not delete journals or blindly repeat it.
+
+Administrative CLI equivalents are `atls-setup syslog-tls-status` and
+`atls-setup configure-syslog-tls`. The latter reads a JSON object from standard
+input with exactly `confirmation`, `address`, `trusted_cidr`, `certificate`, `key`,
+and `client_ca`; PEM values are strings and the confirmation is
+`CONFIGURE TLS SYSLOG`. Do not put keys in command-line arguments or shell history.
+
+Previously built QCOW2 files do not acquire this feature automatically; rebuild
+or update their bootc image. Existing plaintext-only journals remain compatible.
+The application-only bootc update is tagged
+`localhost/atls-single-host-v1-tls-20261211:{arm64,amd64}` and reuses the previously
+tested foundation/package layers; no shared CA or private key is baked into it.
+Verification on 2026-12-11 passed 95 host unit tests on each architecture and 28
+Cockpit logic tests, the ARM64 TLS framing/rejection suite, and an isolated native
+AMD64 TLS exchange with exact envelope preservation. An installed ARM64 appliance
+passed certificate/key replacement and reboot with 30/30 external TLS messages
+both searchable and archived byte-for-byte, plus a 3 TCP/3 UDP plaintext
+regression check in both destinations. Missing/untrusted client certificates,
+plaintext on 6514 and wrong server names were rejected. This is not a full
+AMD64 appliance lifecycle or customer-hypervisor qualification.
+
+#### Isolated component tests
+
 With the pinned Vector and Node images above, rootless Podman, and OpenSSL on
 an ARM64 Linux host:
 
@@ -967,15 +1025,16 @@ on exit. Vector has `--network none`; the client shares only that isolated
 namespace. No host ports, firewall rules, SSH settings, or host users are changed.
 Read-only test mounts disable SELinux labels only for the test containers.
 
-The development `components/vector/syslog-tls.yaml` fragment listens on loopback,
+The `components/vector/syslog-tls.yaml` template listens on loopback in isolation;
+appliance setup substitutes the assigned ingest address. It
 requires a trusted client certificate, limits concurrent connections to 32 and
 TLS handshakes to five seconds, and uses LF-delimited raw bytes. The event limit
 is 65,536 payload bytes; oversize frames are dropped, not truncated, with a Vector
 diagnostic. These are development limits, not yet Cockpit-configurable. The LF
 delimiter is excluded from evidence; all other payload bytes, including CR and
 invalid UTF-8, are retained. Embedded LF requires a different framing protocol.
-Automated certificate provisioning and listener-to-search wiring are not
-implemented in the image. A separate disk-buffered search sink is tested below.
+Certificates are imported explicitly rather than automatically provisioned.
+A separate disk-buffered search sink is tested below.
 
 Tests check fragmented/coalesced writes, multibyte text, exact binary/CR payloads,
 the exact size boundary and boundary-plus-one rejection, post-rejection recovery,

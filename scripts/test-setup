@@ -11,7 +11,7 @@ podman image exists "$image" || {
 }
 podman run --rm --pull=never --network none --read-only --cap-drop all \
     --security-opt no-new-privileges --security-opt label=disable \
-    --volume "$project_dir/components/host:/project/components/host:ro" \
-    --volume "$project_dir/tests/host:/tests:ro" \
+    --volume "$project_dir/components:/project/components:ro" \
+    --volume "$project_dir/tests/host:/project/tests/host:ro" \
     --env PYTHONPATH=/project --env PYTHONDONTWRITEBYTECODE=1 \
-    --entrypoint /usr/bin/python3 "$image" -m unittest discover -s /tests -v
+    --entrypoint /usr/bin/python3 "$image" -m unittest discover -s /project/tests/host -v

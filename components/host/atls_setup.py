@@ -57,6 +57,14 @@ COCKPIT_KEY = Path("/etc/atls/cockpit/ws-certs.d/50-atls.key")
 MANAGEMENT_ZONE = Path("/etc/firewalld/zones/public.xml")
 ETC = Path("/etc/atls")
 VECTOR_ASSETS = Path("/usr/share/atls/vector")
+SYSLOG_TLS_STATE = Path("/var/lib/atls/setup/syslog-tls.json")
+SYSLOG_TLS_PRIVATE = Path("/var/lib/atls/setup/syslog-tls")
+SYSLOG_TLS_OVERRIDE = Path("/etc/containers/systemd/atls-vector.container.d/40-atls-syslog-tls.conf")
+SYSLOG_TLS_SECRETS = {
+    "atls-syslog-ca": "syslog-ca.crt",
+    "atls-syslog-server-cert": "server.crt",
+    "atls-syslog-server-key": "server.key",
+}
 IMAGES = {
     name: atls_platform.IMAGE_IDS[atls_platform.architecture()][name]
     for name in ("opensearch", "vector")
@@ -246,6 +254,21 @@ def inventory() -> Inventory:
     )
 
 
+def ingest_network(address: object, cidr: object) -> tuple[str, str]:
+    if not isinstance(address, str) or not isinstance(cidr, str):
+        raise SetupError("Ingest address and trusted network must be strings")
+    ip = ipaddress.IPv4Address(address)
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+        raise SetupError("Ingest must bind an assigned, non-loopback unicast IPv4 address")
+    if "/" not in cidr:
+        raise SetupError("Trusted ingest network must include an IPv4 CIDR prefix")
+    network = ipaddress.IPv4Network(cidr, strict=False)
+    if network.prefixlen != 0 and any(network.overlaps(ipaddress.IPv4Network(reserved)) for reserved in
+                                     ("0.0.0.0/8", "127.0.0.0/8", "224.0.0.0/3")):
+        raise SetupError("Select all IPv4 senders or a valid legacy unicast sender network")
+    return str(ip), str(network)
+
+
 def configuration(value: object) -> Configuration:
     request = mapping(value, "Configuration")
     if set(request) != set(Configuration.__annotations__):
@@ -265,16 +288,7 @@ def configuration(value: object) -> Configuration:
     if not isinstance(address, str) or not isinstance(cidr, str):
         raise SetupError("Ingest address and trusted network must be strings")
     if tcp or udp:
-        ip = ipaddress.IPv4Address(address)
-        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
-            raise SetupError("Ingest must bind an assigned, non-loopback unicast IPv4 address")
-        if "/" not in cidr:
-            raise SetupError("Trusted ingest network must include an IPv4 CIDR prefix")
-        network = ipaddress.IPv4Network(cidr, strict=False)
-        if network.prefixlen != 0 and any(network.overlaps(ipaddress.IPv4Network(reserved)) for reserved in
-                                         ("0.0.0.0/8", "127.0.0.0/8", "224.0.0.0/3")):
-            raise SetupError("Select all IPv4 senders or a valid legacy unicast sender network")
-        address, cidr = str(ip), str(network)
+        address, cidr = ingest_network(address, cidr)
     elif address or cidr:
         raise SetupError("Leave ingest address and network empty when all listeners are disabled")
     return Configuration(
@@ -996,7 +1010,7 @@ def archive_status() -> dict[str, object]:
         runtime = runtime_status()
         config = runtime.get("configuration")
         available = (runtime.get("enabled") is True and runtime.get("phase") == "ready" and
-                     isinstance(config, dict) and bool(listener_protocols(configuration(config))) and
+                     isinstance(config, dict) and bool(listener_endpoints(configuration(config))) and
                      mapping(runtime.get("services"), "Runtime services").get("vector") == "active")
         return {"enabled": False, "phase": "unconfigured", "installation_available": available}
     if record.get("phase") != "ready":
@@ -1406,6 +1420,188 @@ def listener_protocols(config: Configuration) -> list[str]:
     return [protocol for protocol, enabled in (("tcp", config["tcp514"]), ("udp", config["udp514"])) if enabled]
 
 
+def syslog_tls_record() -> dict[str, object] | None:
+    if not SYSLOG_TLS_STATE.exists():
+        return None
+    record = mapping(json.loads(SYSLOG_TLS_STATE.read_text()), "TLS syslog journal")
+    if record.get("schema_version") != 1 or record.get("phase") not in ("installing", "ready", "failed"):
+        raise SetupError("Unsupported TLS syslog journal")
+    ingest_network(record.get("address"), record.get("trusted_cidr"))
+    return record
+
+
+def syslog_tls_rule(record: dict[str, object]) -> str:
+    address, cidr = ingest_network(record.get("address"), record.get("trusted_cidr"))
+    return (f'rule family="ipv4" source address="{cidr}" destination address="{address}" '
+            'port port="6514" protocol="tcp" accept')
+
+
+def listener_endpoints(config: Configuration) -> list[tuple[str, int, str]]:
+    endpoints = [(config["ingest_address"], 514, protocol) for protocol in listener_protocols(config)]
+    tls = syslog_tls_record()
+    if tls is not None:
+        address, _ = ingest_network(tls.get("address"), tls.get("trusted_cidr"))
+        endpoints.append((address, 6514, "tcp"))
+    return endpoints
+
+
+def verify_syslog_tls(record: dict[str, object]) -> None:
+    if record.get("phase") != "ready":
+        raise SetupError("TLS syslog configuration is incomplete; inspect its journal before recovery")
+    manifest = mapping(record.get("files"), "TLS syslog manifest")
+    if set(manifest) != set(SYSLOG_TLS_SECRETS.values()):
+        raise SetupError("TLS syslog certificate manifest is incomplete")
+    for filename, digest in manifest.items():
+        path = SYSLOG_TLS_PRIVATE / filename
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or
+                hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise SetupError(f"TLS syslog credentials have drifted: {filename}")
+    info = SYSLOG_TLS_OVERRIDE.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o644 or
+            hashlib.sha256(SYSLOG_TLS_OVERRIDE.read_bytes()).hexdigest() != record.get("override_sha256")):
+        raise SetupError("TLS syslog Vector service configuration has drifted")
+    for filename in ("server.crt", "syslog-ca.crt"):
+        command(["/usr/bin/openssl", "x509", "-in", str(SYSLOG_TLS_PRIVATE / filename),
+                 "-noout", "-checkend", "0"])
+
+
+def syslog_tls_status() -> dict[str, object]:
+    record = syslog_tls_record()
+    if record is None:
+        if SYSLOG_TLS_PRIVATE.exists() or SYSLOG_TLS_OVERRIDE.exists():
+            return {"enabled": False, "phase": "orphaned", "recovery_required": True}
+        runtime = runtime_status() if appliance() else {}
+        return {"enabled": False, "phase": "unconfigured",
+                "configuration_available": runtime.get("enabled") is True and runtime.get("phase") == "ready"}
+    if record.get("phase") != "ready":
+        return {"enabled": False, "phase": record["phase"], "error": record.get("error"),
+                "recovery_required": True}
+    runtime_configuration(runtime_record())
+    return {"enabled": True, "phase": "ready", "configuration_available": True,
+            "address": record["address"], "trusted_cidr": record["trusted_cidr"],
+            "server": certificate_details(SYSLOG_TLS_PRIVATE / "server.crt"),
+            "client_ca": certificate_details(SYSLOG_TLS_PRIVATE / "syslog-ca.crt")}
+
+
+def configure_syslog_tls(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("TLS syslog configuration is allowed only on an enrolled bootc appliance")
+    request = mapping(value, "TLS syslog configuration")
+    if (set(request) != {"confirmation", "address", "trusted_cidr", "certificate", "key", "client_ca"} or
+            request["confirmation"] != "CONFIGURE TLS SYSLOG"):
+        raise SetupError("Explicit CONFIGURE TLS SYSLOG confirmation and all TLS fields are required")
+    address, cidr = ingest_network(request["address"], request["trusted_cidr"])
+    material = {}
+    for field, filename in (("certificate", "server.crt"), ("key", "server.key"), ("client_ca", "syslog-ca.crt")):
+        text = request[field]
+        if not isinstance(text, str) or not text or len(text.encode()) > 1024 * 1024:
+            raise SetupError("Each TLS PEM file must be nonempty and no larger than 1 MiB")
+        material[filename] = text
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        runtime = runtime_record()
+        if runtime.get("phase") != "ready":
+            raise SetupError("TLS syslog requires healthy activated logging, outside disk preservation")
+        config = runtime_configuration(runtime)
+        if max(usage_percent(config).values()) >= 90:
+            raise SetupError("TLS syslog cannot start while disk preservation is required")
+        if address not in inventory()["ingest_addresses"]:
+            raise SetupError("TLS syslog address is not currently assigned")
+        previous = syslog_tls_record()
+        if previous is None and (SYSLOG_TLS_PRIVATE.exists() or SYSLOG_TLS_OVERRIDE.exists()):
+            raise SetupError("Orphaned TLS syslog files require recovery inspection")
+        record: dict[str, object] = {
+            "schema_version": 1, "phase": "installing", "address": address, "trusted_cidr": cidr,
+            "audit_uid": Path("/proc/self/loginuid").read_text().strip(), "updated_at": int(time.time()),
+        }
+        existing = set(command(["/usr/bin/podman", "secret", "ls", "--format", "{{.Name}}"]).splitlines())
+        expected_secrets = set(SYSLOG_TLS_SECRETS) if previous is not None else set()
+        if existing & set(SYSLOG_TLS_SECRETS) != expected_secrets:
+            raise SetupError("TLS syslog secrets are missing or already exist; inspect before recovery")
+        rule = syslog_tls_rule(record)
+        if previous is None or rule != syslog_tls_rule(previous):
+            if firewall_query(rule) or firewall_query(rule, permanent=True):
+                raise SetupError("TLS syslog firewall rule already exists; inspect before configuration")
+        with tempfile.TemporaryDirectory(prefix="atls-syslog-tls-", dir="/run") as temporary:
+            directory = Path(temporary)
+            for filename, text in material.items():
+                atomic_write(directory / filename, text)
+            validate_certificate_files(directory / "server.crt", directory / "server.key", address=address)
+            # Use one explicit CA so its trust and expiry can be audited without ambiguity.
+            ca_text = material["syslog-ca.crt"]
+            if (ca_text.count("-----BEGIN CERTIFICATE-----") != 1 or
+                    re.sub(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", "",
+                           ca_text, flags=re.DOTALL).strip()):
+                raise SetupError("Client CA must contain exactly one PEM CA certificate")
+            ca = directory / "syslog-ca.crt"
+            command(["/usr/bin/openssl", "verify", "-check_ss_sig", "-CAfile", str(ca), str(ca)])
+            ca_details = command(["/usr/bin/openssl", "x509", "-in", str(ca), "-noout", "-text"])
+            if "CA:TRUE" not in ca_details:
+                raise SetupError("Client CA certificate must have CA:TRUE basic constraints")
+            command(["/usr/bin/openssl", "x509", "-in", str(ca), "-noout",
+                     "-checkend", str(CERTIFICATE_RENEW_BEFORE)])
+            command(["/usr/bin/openssl", "verify", "-purpose", "sslserver", "-CAfile", str(ca),
+                     "-untrusted", str(directory / "server.crt"), str(directory / "server.crt")])
+        try:
+            ingress(config, False)
+            ingress(config, False, permanent=True)
+            command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+            atomic_write(SYSLOG_TLS_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+            SYSLOG_TLS_PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(SYSLOG_TLS_PRIVATE, 0o700)
+            for name, filename in SYSLOG_TLS_SECRETS.items():
+                atomic_write(SYSLOG_TLS_PRIVATE / filename, material[filename])
+                if previous is not None:
+                    command(["/usr/bin/podman", "secret", "rm", name])
+                command(["/usr/bin/podman", "secret", "create", name, str(SYSLOG_TLS_PRIVATE / filename)])
+            override = (VECTOR_ASSETS / "syslog-tls.container.conf").read_text()
+            SYSLOG_TLS_OVERRIDE.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            atomic_write(SYSLOG_TLS_OVERRIDE, override, 0o644)
+            files = {"vector/syslog-tls.yaml": (VECTOR_ASSETS / "syslog-tls.yaml").read_text().replace(
+                "127.0.0.1:6514", f"{address}:6514")}
+            if not listener_protocols(config) and previous is None:
+                for filename in ("envelope.yaml", "search-sink.yaml", "health-metrics.yaml"):
+                    files[f"vector/{filename}"] = (VECTOR_ASSETS / filename).read_text().replace(
+                        "max_size: 536870912", f'max_size: {budgets(config)["buffers"] * 4 // 5}')
+            (ETC / "vector").mkdir(mode=0o755, exist_ok=True)
+            manifest = mapping(runtime.get("files"), "Runtime manifest")
+            for relative, text in files.items():
+                atomic_write(ETC / relative, text, 0o644)
+                manifest[relative] = hashlib.sha256(text.encode()).hexdigest()
+            runtime["files"] = manifest
+            save_runtime(runtime)
+            record.update(
+                phase="ready", files={name: hashlib.sha256(text.encode()).hexdigest() for name, text in material.items()},
+                override_sha256=hashlib.sha256(override.encode()).hexdigest(),
+            )
+            atomic_write(SYSLOG_TLS_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+            atomic_write(ETC / "vector/ready", "")
+            command(["/usr/bin/systemctl", "daemon-reload"])
+            command(["/usr/bin/systemctl", "start", "atls-vector.service"])
+            wait_vector(config)
+            ingress(config, True, permanent=True)
+            ingress(config, True)
+            return syslog_tls_status()
+        except (SetupError, ValueError, OSError) as error:
+            record.update(phase="failed", error=str(error))
+            cleanup_errors = []
+            for operation in (
+                lambda: command(["/usr/bin/systemctl", "stop", "atls-vector.service"]),
+                lambda: ingress(config, False), lambda: ingress(config, False, permanent=True),
+            ):
+                try:
+                    operation()
+                except (SetupError, ValueError, OSError) as cleanup_error:
+                    cleanup_errors.append(str(cleanup_error))
+            record["cleanup_errors"] = cleanup_errors
+            atomic_write(SYSLOG_TLS_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
+            raise SetupError(f"{error}" + (f"; cleanup failed: {cleanup_errors}" if cleanup_errors else "")) from error
+    finally:
+        os.close(lock)
+
+
 def firewall_query(rule: str, *, permanent: bool = False) -> bool:
     args = ["/usr/bin/firewall-cmd", "--zone=public"]
     if permanent:
@@ -1435,8 +1631,11 @@ def firewall_port_query(port: int, *, permanent: bool = False) -> bool:
 
 
 def ingress(config: Configuration, enabled: bool, *, permanent: bool = False) -> None:
-    for protocol in listener_protocols(config):
-        rule = firewall_rule(config, protocol)
+    rules = [firewall_rule(config, protocol) for protocol in listener_protocols(config)]
+    tls = syslog_tls_record()
+    if tls is not None:
+        rules.append(syslog_tls_rule(tls))
+    for rule in rules:
         if firewall_query(rule, permanent=permanent) == enabled:
             continue
         args = ["/usr/bin/firewall-cmd", "--zone=public"]
@@ -1467,14 +1666,18 @@ def runtime_configuration(record: dict[str, object]) -> Configuration:
         raise SetupError("Prepared search credentials or retention are unavailable")
     manifest = mapping(record.get("files"), "Runtime manifest")
     expected = {"opensearch/opensearch.yml"}
-    if listener_protocols(config):
+    if listener_endpoints(config):
         expected.update(("vector/envelope.yaml", "vector/search-sink.yaml"))
         if "vector/health-metrics.yaml" in manifest:
             expected.add("vector/health-metrics.yaml")
         expected.update(f"vector/syslog-{protocol}.yaml" for protocol in listener_protocols(config))
+    tls = syslog_tls_record()
+    if tls is not None:
+        verify_syslog_tls(tls)
+        expected.add("vector/syslog-tls.yaml")
     archive = archive_service_record()
     if archive is not None:
-        if archive.get("phase") != "ready" or not listener_protocols(config):
+        if archive.get("phase") != "ready" or not listener_endpoints(config):
             raise SetupError("Archive installation is incomplete; recovery inspection is required")
         if not archive_storage_status().get("ready"):
             raise SetupError("Dedicated archive storage is unavailable")
@@ -2033,10 +2236,10 @@ def wait_vector(config: Configuration) -> None:
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         listening = all(
-            f'{config["ingest_address"]}:514' in command([
+            f"{address}:{port}" in command([
                 "/usr/sbin/ss", "--no-header", "--listening", "--numeric", f"--{protocol}",
             ]).split()
-            for protocol in listener_protocols(config)
+            for address, port, protocol in listener_endpoints(config)
         )
         if listening:
             command(["/usr/bin/systemctl", "is-active", "--quiet", "atls-vector.service"])
@@ -2224,8 +2427,9 @@ def guard_runtime(*, boot: bool = False) -> dict[str, object]:
             if paused:
                 command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
                 ingress(config, False)
-            elif listener_protocols(config):
-                if config["ingest_address"] not in inventory()["ingest_addresses"]:
+            elif listener_endpoints(config):
+                if any(address not in inventory()["ingest_addresses"]
+                       for address, _, _ in listener_endpoints(config)):
                     raise SetupError("Planned ingest address is no longer assigned")
                 command(["/usr/bin/systemctl", "start", "atls-vector.service"])
                 if boot or record["phase"] == "preservation":
@@ -2407,12 +2611,12 @@ def main() -> int:
             }
         elif sys.argv[1:] in (["preview"], ["prepare-storage"], ["prepare-search"], ["activate-runtime"],
                               ["install-dashboards"], ["replace-certificate"], ["renew-certificate"],
-                              ["register-cockpit-certificate"],
+                              ["register-cockpit-certificate"], ["configure-syslog-tls"],
                               ["prepare-archive-storage"], ["install-archive"],
                               ["archive-batches"], ["replay-archive"]):
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required for setup operations")
-            limit = 4_200_000 if sys.argv[1] == "replace-certificate" else 16384
+            limit = 4_200_000 if sys.argv[1] in ("replace-certificate", "configure-syslog-tls") else 16384
             request = sys.stdin.buffer.read(limit + 1)
             if len(request) > limit:
                 raise SetupError("Configuration exceeds the allowed size")
@@ -2431,6 +2635,8 @@ def main() -> int:
                 response = renew_certificate(value)
             elif sys.argv[1] == "register-cockpit-certificate":
                 response = register_cockpit_certificate(value)
+            elif sys.argv[1] == "configure-syslog-tls":
+                response = configure_syslog_tls(value)
             elif sys.argv[1] == "prepare-archive-storage":
                 response = prepare_archive_storage(value)
             elif sys.argv[1] == "install-archive":
@@ -2441,6 +2647,10 @@ def main() -> int:
                 response = replay_archive(value)
             else:
                 response = install_dashboards(value)
+        elif sys.argv[1:] == ["syslog-tls-status"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify TLS syslog")
+            response = syslog_tls_status()
         elif sys.argv[1:] == ["archive-status"]:
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required to verify the local archive")
@@ -2486,7 +2696,7 @@ def main() -> int:
             if sys.argv[1] == "check-storage" and not response["ready"]:
                 raise SetupError("Dedicated storage is not ready; inspect the storage journal")
         else:
-            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage|archive-status|install-archive|archive-batches|replay-archive")
+            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|configure-syslog-tls|syslog-tls-status|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage|archive-status|install-archive|archive-batches|replay-archive")
         print(json.dumps(response))
         return 0
     except (SetupError, atls_archive.ArchiveError, atls_forensics.ForensicVerificationError, ValueError, OSError) as error:

@@ -70,7 +70,8 @@
           <p>Both are disabled by default. When enabled on the selected ingest IPv4 address, they accept
             any sender without an IP allowlist. Plaintext has no encryption or sender authentication:
             any reachable sender can inject logs or consume ingest capacity.
-            SSH/Cockpit management restrictions are unchanged. TLS listener setup is not implemented yet.</p>
+            SSH/Cockpit management restrictions are unchanged. Configure mutual TLS on the Logging page
+            after activation; plaintext listeners can remain disabled.</p>
           <label for="setup-ingest-address">Assigned ingest IPv4 address</label>
           <select id="setup-ingest-address" disabled></select>
           <p>Preview requires administrative access to inspect disk signatures.
@@ -137,7 +138,7 @@
       <p>Disk admission is checked every minute: warning at 70%, critical at 80%, ingest stops
         at 90% and resumes only below 75%. Search remains available to reclaim eligible indexes.
         Stopping ingest disconnects TCP senders; UDP can be lost. Hard quotas remain enforced.
-        This development version has no listener reconfiguration, password reset or certificate rotation.</p>
+        Plaintext listener reconfiguration and search password/certificate reset are not implemented.</p>
       <button id="runtime-refresh" type="button">Check runtime and disk guardrails</button>
       <p id="runtime-status" role="status"></p>
       <form id="runtime-form">
@@ -149,6 +150,38 @@
         </fieldset>
       </form>
       <p id="runtime-error" role="alert"></p>
+      <h3>Mutual TLS syslog - TCP 6514</h3>
+      <p>After logging activation, import a server certificate/full chain, its unencrypted private key,
+        and one trusted root CA certificate. The server chain must verify against this CA and cover the
+        assigned ingest IPv4 address. Every sender must verify the server and present a client certificate
+        issued by that CA. Certificates must have at least seven days remaining.
+        The bundled receiver uses TLS 1.2 and LF-delimited messages (65,536 payload bytes maximum).</p>
+      <p>This also works with both plaintext listeners disabled. Reconfiguration replaces the TLS
+        certificates and sender network; it does not change plaintext listeners, search, archive or
+        management access. Ingest briefly stops during changes; senders must buffer and retry.
+        Imported certificates are monitored for expiry but are not automatically renewed.
+        A failed change stops ingest and requires administrator recovery inspection.</p>
+      <button id="tls-refresh" type="button">Check TLS syslog</button>
+      <p id="tls-status" role="status"></p>
+      <form id="tls-form">
+        <fieldset id="tls-fields" disabled>
+          <legend>Configure or replace TLS syslog</legend>
+          <label for="tls-address">Assigned ingest IPv4 address</label>
+          <input id="tls-address" type="text" autocomplete="off" required>
+          <label for="tls-network">Trusted sender IPv4 CIDR</label>
+          <input id="tls-network" type="text" value="0.0.0.0/0" autocomplete="off" required>
+          <label for="tls-certificate">Server certificate PEM or full chain</label>
+          <input id="tls-certificate" type="file" accept=".crt,.cer,.pem" required>
+          <label for="tls-key">Unencrypted server private key PEM</label>
+          <input id="tls-key" type="file" accept=".key,.pem" required>
+          <label for="tls-ca">Trusted root CA certificate PEM (never its private key)</label>
+          <input id="tls-ca" type="file" accept=".crt,.cer,.pem" required>
+          <label for="tls-confirmation">Type CONFIGURE TLS SYSLOG</label>
+          <input id="tls-confirmation" type="text" autocomplete="off" spellcheck="false" required>
+          <button type="submit">Validate and configure TLS syslog</button>
+        </fieldset>
+      </form>
+      <p id="tls-error" role="alert"></p>
     </section>
     <section data-atls-page="dashboards" aria-labelledby="dashboards-heading" hidden>
       <h2 id="dashboards-heading">OpenSearch Dashboards</h2>

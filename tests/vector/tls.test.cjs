@@ -71,6 +71,9 @@ test("TLS listener preserves supported payloads and rejects invalid input", { ti
     }
     assert.ok(ready, "Vector TLS listener did not become ready");
 
+    await assert.rejects(send([], {
+        minVersion: "TLSv1.1", maxVersion: "TLSv1.1", ciphers: "DEFAULT:@SECLEVEL=0",
+    }));
     await assert.rejects(send([frame(Buffer.from("no-client-certificate"))], {
         cert: undefined, key: undefined,
     }));

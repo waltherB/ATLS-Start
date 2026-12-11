@@ -21,13 +21,17 @@ class RuntimeTests(unittest.TestCase):
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         original_open = os.open
 
-        def open_fixture(path, flags, mode=0o777):
-            return original_open(directory / "lock" if path == "/run/atls-setup.lock" else path, flags, mode)
+        def open_fixture(path, flags, mode=0o777, *, dir_fd=None):
+            return original_open(directory / "lock" if path == "/run/atls-setup.lock" else path,
+                                 flags, mode, dir_fd=dir_fd)
 
         stack.enter_context(mock.patch.object(setup.os, "open", side_effect=open_fixture))
         stack.enter_context(mock.patch.object(setup, "RUNTIME_STATE", directory / "runtime.json"))
         stack.enter_context(mock.patch.object(setup, "ETC", directory / "etc"))
         stack.enter_context(mock.patch.object(setup, "DATA", directory / "data"))
+        stack.enter_context(mock.patch.object(setup, "SYSLOG_TLS_STATE", directory / "syslog-tls.json"))
+        stack.enter_context(mock.patch.object(setup, "SYSLOG_TLS_PRIVATE", directory / "syslog-tls"))
+        stack.enter_context(mock.patch.object(setup, "SYSLOG_TLS_OVERRIDE", directory / "tls.conf"))
         for pool in ("search", "buffers"):
             (directory / "data" / pool / "data").mkdir(parents=True)
         stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
@@ -187,3 +191,110 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn('source address="0.0.0.0/0"', setup.firewall_rule(config, "tcp"))
         config["trusted_ingest_cidr"] = "192.0.2.0/24"
         self.assertIn('source address="192.0.2.0/24"', setup.firewall_rule(config, "udp"))
+
+    def tls_fixture(self, stack: contextlib.ExitStack, *, plaintext: bool = True):
+        directory, command = self.fixture(stack)
+        setup.ETC.mkdir()
+        config = configuration()
+        if not plaintext:
+            config.update(tcp514=False, udp514=False, ingest_address="", trusted_ingest_cidr="")
+        setup.save_runtime({"schema_version": 1, "phase": "ready", "configuration": config,
+                            "files": {"opensearch/opensearch.yml": "existing"}})
+        stack.enter_context(mock.patch.object(setup, "runtime_configuration", return_value=config))
+        stack.enter_context(mock.patch.object(setup, "usage_percent", return_value={"search": 10}))
+        stack.enter_context(mock.patch.object(setup, "inventory", return_value={"ingest_addresses": ["192.0.2.10"]}))
+        stack.enter_context(mock.patch.object(setup, "firewall_query", return_value=False))
+        stack.enter_context(mock.patch.object(setup, "validate_certificate_files"))
+        stack.enter_context(mock.patch.object(setup, "syslog_tls_status", return_value={"enabled": True}))
+        stack.enter_context(mock.patch.object(setup, "VECTOR_ASSETS", Path(setup.__file__).resolve().parents[1] / "vector"))
+        command.side_effect = lambda args, **kwargs: "CA:TRUE" if "-text" in args else ""
+        request = {
+            "confirmation": "CONFIGURE TLS SYSLOG", "address": "192.0.2.10", "trusted_cidr": "192.0.2.0/24",
+            "certificate": "server-pem", "key": "private-key",
+            "client_ca": "-----BEGIN CERTIFICATE-----\nca-pem\n-----END CERTIFICATE-----\n",
+        }
+        return directory, command, config, request
+
+    def test_tls_only_install_and_plaintext_upgrade_preserve_runtime_sinks_and_guardrails(self) -> None:
+        for plaintext in (False, True):
+            with self.subTest(plaintext=plaintext), contextlib.ExitStack() as stack:
+                directory, command, config, request = self.tls_fixture(stack, plaintext=plaintext)
+                ingress = stack.enter_context(mock.patch.object(setup, "ingress"))
+                wait = stack.enter_context(mock.patch.object(setup, "wait_vector"))
+                self.assertEqual(setup.configure_syslog_tls(request), {"enabled": True})
+                record = setup.syslog_tls_record()
+                self.assertEqual(record["phase"], "ready")
+                self.assertNotIn("private-key", setup.SYSLOG_TLS_STATE.read_text())
+                installed = (setup.ETC / "vector/syslog-tls.yaml").read_text()
+                self.assertIn("192.0.2.10:6514", installed)
+                self.assertIn("verify_certificate: true", installed)
+                runtime = setup.runtime_record()
+                self.assertEqual(runtime["configuration"], config)
+                self.assertEqual(runtime["files"]["opensearch/opensearch.yml"], "existing")
+                self.assertIn("vector/syslog-tls.yaml", runtime["files"])
+                if not plaintext:
+                    self.assertIn("vector/search-sink.yaml", runtime["files"])
+                    self.assertIn("vector/envelope.yaml", runtime["files"])
+                self.assertEqual(setup.SYSLOG_TLS_PRIVATE.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((setup.SYSLOG_TLS_PRIVATE / "server.key").stat().st_mode & 0o777, 0o600)
+                wait.assert_called_once_with(config)
+                self.assertEqual(ingress.call_args_list, [
+                    mock.call(config, False), mock.call(config, False, permanent=True),
+                    mock.call(config, True, permanent=True), mock.call(config, True),
+                ])
+                created = [call.args[0] for call in command.call_args_list if call.args[0][1:3] == ["secret", "create"]]
+                self.assertEqual(len(created), 3)
+                self.assertIn(("192.0.2.10", 6514, "tcp"), setup.listener_endpoints(config))
+
+    def test_tls_validation_failure_does_not_stop_existing_ingest_or_persist_keys(self) -> None:
+        with contextlib.ExitStack() as stack:
+            _, command, _, request = self.tls_fixture(stack)
+            stack.enter_context(mock.patch.object(setup, "validate_certificate_files",
+                                                 side_effect=setup.SetupError("Certificate and key do not match")))
+            ingress = stack.enter_context(mock.patch.object(setup, "ingress"))
+            with self.assertRaisesRegex(setup.SetupError, "do not match"):
+                setup.configure_syslog_tls(request)
+            ingress.assert_not_called()
+            self.assertFalse(setup.SYSLOG_TLS_STATE.exists())
+            self.assertFalse(setup.SYSLOG_TLS_PRIVATE.exists())
+            self.assertFalse(any("stop" in call.args[0] for call in command.call_args_list))
+
+    def test_tls_secret_failure_is_durable_and_closes_all_ingress(self) -> None:
+        with contextlib.ExitStack() as stack:
+            _, command, config, request = self.tls_fixture(stack)
+
+            def execute(args, **kwargs):
+                if "-text" in args:
+                    return "CA:TRUE"
+                if args[1:3] == ["secret", "create"]:
+                    raise setup.SetupError("secret creation failed")
+                return ""
+
+            command.side_effect = execute
+            ingress = stack.enter_context(mock.patch.object(setup, "ingress"))
+            with self.assertRaisesRegex(setup.SetupError, "secret creation failed"):
+                setup.configure_syslog_tls(request)
+            self.assertEqual(setup.syslog_tls_record()["phase"], "failed")
+            self.assertEqual(ingress.call_args_list[-2:], [
+                mock.call(config, False), mock.call(config, False, permanent=True),
+            ])
+
+    def test_tls_firewall_and_readiness_use_6514_not_plaintext_514(self) -> None:
+        with contextlib.ExitStack() as stack:
+            _, command = self.fixture(stack)
+            setup.atomic_write(setup.SYSLOG_TLS_STATE, json.dumps({
+                "schema_version": 1, "phase": "ready", "address": "192.0.2.11", "trusted_cidr": "192.0.2.0/24",
+            }))
+            config = configuration()
+            stack.enter_context(mock.patch.object(setup, "firewall_query", return_value=False))
+            setup.ingress(config, True)
+            rules = [call.args[0][-1] for call in command.call_args_list]
+            self.assertTrue(any('destination address="192.0.2.11" port port="6514" protocol="tcp"' in rule
+                                for rule in rules))
+            self.assertTrue(any('port port="514" protocol="udp"' in rule for rule in rules))
+            outputs = iter(["192.0.2.10:514", "192.0.2.10:514", "",
+                            "192.0.2.10:514", "192.0.2.10:514", "192.0.2.11:6514", ""])
+            command.side_effect = lambda *args, **kwargs: next(outputs)
+            sleep = stack.enter_context(mock.patch.object(setup.time, "sleep"))
+            setup.wait_vector(config)
+            sleep.assert_called_once_with(1)

@@ -83,4 +83,76 @@
       refresh.disabled = false;
     }
   });
+
+  const tls = id => document.getElementById(`tls-${id}`);
+
+  function showTlsStatus(result) {
+    if (typeof result.enabled !== "boolean" || typeof result.phase !== "string")
+      throw new Error("Invalid TLS syslog status");
+    tls("fields").disabled = !result.configuration_available;
+    if (result.recovery_required) {
+      tls("status").textContent = `TLS syslog recovery required: ${result.error || result.phase}. Inspect before retrying.`;
+    } else if (result.enabled) {
+      if (typeof result.address !== "string" || typeof result.trusted_cidr !== "string" ||
+          typeof result.server?.expires_at !== "string" || typeof result.server?.fingerprint !== "string" ||
+          typeof result.client_ca?.expires_at !== "string")
+        throw new Error("Incomplete TLS syslog status");
+      tls("address").value = result.address;
+      tls("network").value = result.trusted_cidr;
+      tls("status").textContent = `Mutual TLS on ${result.address}:6514; senders ${result.trusted_cidr}. ` +
+        `Server expires ${result.server.expires_at}; client CA expires ${result.client_ca.expires_at}. ` +
+        `${result.server.fingerprint}. Imported certificates require manual replacement.`;
+    } else {
+      tls("status").textContent = result.configuration_available ?
+        "TLS syslog is not configured. Import certificates to enable TCP 6514." :
+        "Activate logging before configuring TLS syslog.";
+    }
+  }
+
+  tls("refresh").addEventListener("click", async () => {
+    tls("refresh").disabled = true;
+    tls("error").textContent = "";
+    tls("fields").disabled = true;
+    try {
+      showTlsStatus(await hostCommand("syslog-tls-status"));
+    } catch (problem) {
+      tls("status").textContent = "TLS syslog verification failed.";
+      tls("error").textContent = problem.message;
+    } finally {
+      tls("refresh").disabled = false;
+    }
+  });
+
+  tls("form").addEventListener("submit", async event => {
+    event.preventDefault();
+    tls("error").textContent = "";
+    if (tls("confirmation").value !== "CONFIGURE TLS SYSLOG") {
+      tls("error").textContent = "Type CONFIGURE TLS SYSLOG exactly to confirm.";
+      return;
+    }
+    tls("fields").disabled = true;
+    tls("refresh").disabled = true;
+    try {
+      const material = {};
+      for (const [field, id] of [["certificate", "certificate"], ["key", "key"], ["client_ca", "ca"]]) {
+        const files = tls(id).files;
+        if (files.length !== 1 || files[0].size === 0 || files[0].size > 1024 * 1024)
+          throw new Error("Select each PEM file, no larger than 1 MiB.");
+        material[field] = await files[0].text();
+      }
+      showTlsStatus(await hostCommand("configure-syslog-tls", {
+        confirmation: "CONFIGURE TLS SYSLOG",
+        address: tls("address").value.trim(),
+        trusted_cidr: tls("network").value.trim(),
+        ...material
+      }));
+    } catch (problem) {
+      tls("status").textContent = "TLS change did not complete. Check TLS status before recovery.";
+      tls("error").textContent = problem.message;
+    } finally {
+      for (const id of ["certificate", "key", "ca", "confirmation"])
+        tls(id).value = "";
+      tls("refresh").disabled = false;
+    }
+  });
 })();

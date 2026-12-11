@@ -29,7 +29,8 @@ Do not use the development preview for customer data.
 
 These are proposed requirements, not tested or approved deployment targets.
 The data disk is separate from the OS disk; size it from the storage preview
-and measured workload. TLS syslog is not yet installed in the appliance. A
+and measured workload. Mutual TLS syslog is now an explicit post-activation
+configuration step; older images require an update. A
 VMware environment is available; confirm an AMD64 target for the ISO test. The
 available local Mac is ARM64; its QEMU tests do not qualify AMD64 VMware or
 ARM64 KVM. An ARM64 KVM test target remains to be identified.
@@ -132,10 +133,11 @@ ARM64 KVM. An ARM64 KVM test target remains to be identified.
 - [ ] Confirm version 1 includes local accounts, Cisco and Linux syslog,
   OpenSearch, Dashboards, and the local operational archive. Defer Keycloak,
   AD federation, and forensic protection to version 2.
-- [ ] Agree whether plaintext TCP/UDP on an isolated network is acceptable or
-  whether syslog over TLS is required. Implement and qualify TLS in the
-  appliance if it is required; the current TLS listener is an isolated test
-  fragment, not an installed runtime feature.
+- [ ] Qualify the installed mutual-TLS syslog listener on both customer targets,
+  including certificate import/replacement, rejected senders, archive delivery,
+  reboot, expiry and disk preservation. The source now integrates TCP 6514 into
+  Cockpit, the firewall and runtime guards; isolated TLS tests alone do not
+  qualify customer deployments. Decide whether plaintext TCP/UDP is acceptable.
 - [ ] Agree expected average and peak log volume, event sizes, query load,
   retention, acceptable loss and duplication, backup recovery point and time,
   and outage duration. Record measurable pass/fail thresholds.
