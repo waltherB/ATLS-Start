@@ -12,22 +12,23 @@ Forensic protection and Keycloak integration are deferred to version 2.
 Local archive is not an independent backup, WORM storage, or high availability.
 Including a feature does not qualify it for customer data.
 
-### Current single-host v1 candidates (2026-12-11)
+### Current single-host v1 candidates (2026-12-11, TLS r2)
 
 Fresh QCOW2 candidates are available on the designated AMD64 test host:
 
-- `/var/lib/libvirt/images/atls-start-arm64-v1-20261211-1053.qcow2`
-- `/var/lib/libvirt/images/atls-start-amd64-v1-20261211-1053.qcow2`
+- `/var/lib/libvirt/images/atls-start-arm64-v1-tls-20261211-r2.qcow2`
+- `/var/lib/libvirt/images/atls-start-amd64-v1-tls-20261211-r2.qcow2`
 
 Both are owned by `qemu:qemu`, mode `0600`, and passed QCOW2 integrity checks.
 Their actual GPT root partitions are exactly 80 GiB. The ARM64 image is also
 available locally at
-`output/atls-single-host-v1-20261211-1053/arm64/qcow2/disk.qcow2`.
-SHA-256:
+`output/atls-single-host-v1-tls-20261211-r2/arm64/qcow2/disk.qcow2`.
+The checksum manifest is saved on the test host as
+`/home/waba/atls-v1-tls-20261211-r2/SHA256SUMS`. SHA-256:
 
 ```text
-bda4f64fec6d98aaa09ec656fe0498a25605dc5c485157d1adb158ce501b886c  ARM64
-e2bae1d6a8185b805f8b9a0a44721007756864dcc96c341ed4aa1a8bd914f139  AMD64
+38a99dc1461a1531e575352e1ffe6fef7a9b594fe7fedae4434a59654d464002  ARM64
+66dcee25a5f8387a081ac8ba3d851088006164142ada47935dc3f6259cdfd1f7  AMD64
 ```
 
 Use fresh UEFI VMs with 4 vCPUs, 16 GiB RAM, and an empty separate data disk
@@ -36,21 +37,44 @@ archive test; the storage preview remains authoritative for capacity.
 Complete console enrollment, then explicitly prepare storage and search,
 activate logging, allocate archive storage, and confirm archive installation
 in Cockpit. Including archive does not automatically erase or format a disk.
-These images are not an in-place upgrade or a customer-qualified release.
+TLS syslog configuration is included: import the dedicated server certificate,
+key and client CA after logging activation. The bundled receiver supports mutual
+TLS 1.2; forced TLS 1.3 is not supported.
 
-Verification performed:
+Logging activation remains a one-time initialization, not a reboot/start button.
+Opening Logging or Local archive now loads current status automatically.
+Activated logging and installed archive services hide repeat setup forms;
+prepared archive storage no longer runs an allocation preview that reports a
+conflict. These fixes are in the new images, not automatically installed on
+existing appliances. These images are not an in-place upgrade or a
+customer-qualified release.
 
-- 91 host unit tests passed on each native Linux architecture, and 26 Cockpit
-  logic tests passed. Real Podman build-context checks passed on both architectures.
-- Both foundation builds generated Cockpit and archive services successfully.
-  Shipped setup, enrollment, and UI files matched the current source, without
-  AppleDouble Quadlets, the obsolete archive-test marker, or private test units.
+Verification performed for TLS and these r2 candidates:
+
+- The TLS implementation passed 95 host unit tests on each native Linux
+  architecture. The current UI changes passed all 32 Cockpit logic tests,
+  including automatic status, repeat-setup prevention and inspection failures.
+- Both foundation images generated Cockpit, archive and Vector services.
+  Shipped setup and changed UI files matched the tested source; images contain
+  no completed enrollment/runtime markers or guest syslog PKI/private TLS state.
 - Fresh enrollment and password-authenticated Cockpit, shell/browser assets,
-  and the archive-standard v1 interface passed on both QCOW2 architectures.
+  and the TLS/archive-standard interface passed on both r2 QCOW2 architectures.
+  Served HTML and logging/archive JavaScript matched the tested source byte-for-byte.
   ARM64 also compared the served TLS certificate to the full console fingerprint.
-  The macOS Expect login harness exited early; these checks used a separate
-  raw-serial driver on ARM64 and QMP keyboard input on AMD64.
-- Native ARM64 and AMD64 component tests passed authenticated local S3,
+  These checks used a raw-serial driver on ARM64 and QMP keyboard input on AMD64;
+  AMD64 first-start image loading needed a longer wait before HTTPS was ready.
+- The installed ARM64 appliance delivered 30 external mutual TLS messages across
+  initial configuration, server certificate/key replacement and reboot, all
+  searchable and archived byte-for-byte. Missing/untrusted client certificates,
+  wrong server names and plaintext on 6514 were rejected. A further three TCP
+  and three UDP plaintext messages also reached search and archive. Native
+  AMD64 isolated TLS exchange, certificate rejection and raw preservation passed.
+  These pipeline checks preceded the UI-only r2 rebuild; a full workload was
+  not repeated inside each fresh QCOW2.
+
+Earlier archive qualification, with unchanged archive backend:
+
+- ARM64 and AMD64 component tests passed authenticated local S3,
   restricted writer permissions, raw Vector archiving, buffered recovery after
   an archive outage and Vector crash, and restart persistence.
 - A separate, never-shipped ARM64 test image exercised the unchanged application
@@ -59,13 +83,10 @@ Verification performed:
   isolated replay without changing the live write alias, outage/Vector restart,
   offline reboot, and missing-disk blocking passed. It did not attach host disks.
 
-AMD64 built from its pinned RHEL base with package installation. ARM64 package
-metadata downloads returned HTTP 403, so its build reused the exact previously
-installed package layer
-`50d16d1a8c89457f035ba3bef6d83782fecc959e9d5fce9fb3eb7d44ef152ad2`
-and rebuilt the current application offline. This does not establish package
-freshness or resolve RPM entitlement. AMD64 full-appliance archive integration,
-production hypervisors, installed TLS syslog, rotation/recovery of internal
+Both r2 builds reused their previously installed TLS image/package layers and
+rebuilt the application offline; no RPM packages were refreshed. This does not
+establish package freshness or resolve the earlier ARM64 RPM entitlement HTTP 403.
+AMD64 full-appliance archive integration, production hypervisors, rotation/recovery of internal
 certificates and credentials, independent backup/restore, upgrade/rollback,
 measured capacity, disk exhaustion, and abrupt power loss remain release gates.
 Earlier preview artifacts and their limitations below are historical.
@@ -510,6 +531,13 @@ and reserved headroom. The preview is read-only; a separate confirmation creates
 a dedicated, quota-limited archive filesystem without installing RustFS. An
 already prepared disk may need expansion before
 archive allocation because older setup plans did not reserve filesystem overhead.
+Opening **Local archive** now loads storage and service status automatically.
+If the archive filesystem is already prepared, no new allocation is needed:
+the capacity-preview/preparation controls are disabled rather than reporting
+the existing filesystem as a conflict. An installed archive hides its installation
+form and enables batch browsing when the service is active. New installations
+still require explicit storage and service confirmations; including the archive
+in the image does not format storage or start ingestion automatically.
 The archive prerequisite is free VG capacity after existing allocations, not the
 disk's nominal size. Required unallocated capacity is 661.08 GB for small
 (511.08 GB archive filesystem plus 150 GB headroom), 3,551.08 GB for medium, and
@@ -813,11 +841,16 @@ explicitly reports that retention is not prepared. They are not activation-ready
 
 #### Controlled runtime activation (current source)
 
-After both preparation steps, open **Activate logging**, check runtime status,
-review the saved listener plan and type `ACTIVATE LOGGING`. This separate
+After both preparation steps, open **Logging**. Runtime and TLS status load
+automatically. A fresh appliance still requires one explicit activation:
+review the saved plaintext listener plan and type `ACTIVATE LOGGING`. This separate
 privileged operation refuses build hosts, legacy bundles, existing application
 data, conflicting secrets, repeat activation and unassigned ingest addresses.
 There is no automatic activation on first boot and no implicit data adoption.
+Once logging is activated, the activation form is hidden and services start
+automatically on subsequent boots. Do not activate again after a reboot or image
+update. TLS on TCP 6514 is configured separately after this one-time initialization;
+an empty plaintext listener plan does not mean an installed TLS listener is disabled.
 
 Activation loads the offline archives and verifies the expected image IDs,
 creates only the normal node/Vector Podman secrets, installs root-owned runtime

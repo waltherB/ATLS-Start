@@ -12,6 +12,9 @@
   let batches = [];
   let nextCursor = "";
   let archiveActive = false;
+  let storagePrepared = false;
+  let storageBlocked = false;
+  element("install-form").hidden = true;
 
   function invalidate() {
     reviewedPlan = null;
@@ -21,7 +24,7 @@
   }
 
   function busy(value) {
-    button.disabled = value;
+    button.disabled = value || storagePrepared || storageBlocked;
     refresh.disabled = value;
     prepare.disabled = value;
     element("confirmation").disabled = value;
@@ -50,6 +53,15 @@
         (!result.ready && result.phase === "unprepared" && result.recovery_required === true) ||
         (!result.ready && result.phase !== "unprepared" && result.recovery_required !== true))
       throw new Error("Invalid archive storage status");
+    storagePrepared = result.ready;
+    storageBlocked = result.recovery_required === true;
+    button.disabled = storagePrepared || storageBlocked;
+    if (storagePrepared || storageBlocked) {
+      invalidate();
+      status.textContent = storagePrepared ?
+        "Archive storage is already prepared. No new allocation is needed." :
+        "Archive preparation is blocked until recovery is inspected.";
+    }
     storageStatus.textContent = result.ready ?
       `Archive filesystem ${result.filesystem_uuid} and its quota are verified. ` +
         (result.service_enabled ? "The archive service is configured." :
@@ -106,6 +118,9 @@
     error.textContent = "";
     status.textContent = "Inspecting prepared archive storage...";
     try {
+      showStorage(await hostCommand("archive-storage-status"));
+      if (storagePrepared || storageBlocked)
+        return;
       showPlan(await hostCommand("archive-storage-plan"));
     } catch (problem) {
       status.textContent = "Archive storage preview failed; no storage was changed.";
@@ -115,7 +130,8 @@
     }
   });
 
-  refresh.addEventListener("click", async () => {
+  async function refreshStorage() {
+    if (refresh.disabled) return;
     invalidate();
     status.textContent = "Preview archive storage again before preparation.";
     busy(true);
@@ -124,12 +140,14 @@
     try {
       showStorage(await hostCommand("archive-storage-status"));
     } catch (problem) {
+      storageBlocked = true;
       storageStatus.textContent = "Archive storage verification failed.";
       error.textContent = problem.message;
     } finally {
       busy(false);
     }
-  });
+  }
+  refresh.addEventListener("click", refreshStorage);
 
   prepare.addEventListener("click", async () => {
     error.textContent = "";
@@ -145,12 +163,15 @@
     storageStatus.textContent = "Preparing archive storage. Do not disconnect or power off.";
     try {
       showStorage(await hostCommand("prepare-archive-storage", request));
+      await refreshService();
     } catch (problem) {
       storageStatus.textContent = "Preparation did not complete. Check archive storage status and the recovery journal.";
       error.textContent = problem.message;
     } finally {
       invalidate();
-      status.textContent = "Preview archive storage again before preparation.";
+      status.textContent = storagePrepared ?
+        "Archive storage is already prepared. No new allocation is needed." :
+        "Preview archive storage again before preparation.";
       busy(false);
     }
   });
@@ -167,6 +188,7 @@
         (!result.enabled && result.phase !== "unconfigured" && result.recovery_required !== true))
       throw new Error("Invalid archive service status");
     element("install-fields").disabled = result.enabled || !result.installation_available;
+    element("install-form").hidden = element("install-fields").disabled;
     archiveActive = result.enabled && result.service === "active";
     element("browse").disabled = !archiveActive;
     if (!archiveActive) {
@@ -188,9 +210,11 @@
           "Prepare archive storage and activate logging before installation.");
   }
 
-  element("service-refresh").addEventListener("click", async () => {
+  async function refreshService() {
+    if (element("service-refresh").disabled) return;
     element("service-refresh").disabled = true;
     element("install-fields").disabled = true;
+    element("install-form").hidden = true;
     archiveActive = false;
     batches = [];
     nextCursor = "";
@@ -208,7 +232,8 @@
     } finally {
       element("service-refresh").disabled = false;
     }
-  });
+  }
+  element("service-refresh").addEventListener("click", refreshService);
 
   element("install-form").addEventListener("submit", async event => {
     event.preventDefault();
@@ -308,4 +333,11 @@
       element("service-refresh").disabled = false;
     }
   });
+
+  async function refreshPage() {
+    if (window.location.hash === "#archive")
+      await Promise.all([refreshStorage(), refreshService()]);
+  }
+  window.addEventListener("hashchange", refreshPage);
+  refreshPage();
 })();

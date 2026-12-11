@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const test = require("node:test");
 const vm = require("node:vm");
 
-function fixture() {
+function fixture(options = {}) {
   const elements = new Map();
   for (const id of ["form", "fields", "status", "error", "refresh", "confirmation"]) {
     elements.set(`runtime-${id}`, {
@@ -21,14 +21,21 @@ function fixture() {
     });
   }
   const requests = [];
-  let current = { enabled: false, phase: "unconfigured", activation_available: true };
+  let current = options.current || { enabled: false, phase: "unconfigured", activation_available: true };
+  let tlsCurrent = { enabled: false, phase: "unconfigured", configuration_available: false };
   let failure = "";
+  const handlers = {};
+  const window = {
+    location: { hash: options.hash || "" },
+    addEventListener(name, callback) { handlers[name] = callback; }
+  };
   const cockpit = {
     spawn(args, options) {
       assert.equal(options.superuser, "require");
       requests.push({ action: args[1] });
       if (args[1] === "runtime-status" || args[1] === "syslog-tls-status")
-        return Promise.resolve(JSON.stringify(current));
+        return failure ? Promise.reject(new Error(failure)) :
+          Promise.resolve(JSON.stringify(args[1] === "syslog-tls-status" ? tlsCurrent : current));
       assert.ok(["activate-runtime", "configure-syslog-tls"].includes(args[1]));
       let respond;
       let reject;
@@ -46,11 +53,12 @@ function fixture() {
     }
   };
   vm.runInNewContext(fs.readFileSync(process.env.RUNTIME_JS, "utf8"), {
-    document: { getElementById: id => elements.get(id) }, cockpit
+    document: { getElementById: id => elements.get(id) }, cockpit, window
   });
   return {
     get: id => elements.get(`runtime-${id}`), tls: id => elements.get(`tls-${id}`), requests,
-    status(value) { current = value; }, fail(message) { failure = message; },
+    status(value) { current = value; tlsCurrent = value; }, fail(message) { failure = message; },
+    navigate(hash) { window.location.hash = hash; return handlers.hashchange(); },
     submit() { return elements.get("runtime-form").submit({ preventDefault() {} }); }
   };
 }
@@ -113,6 +121,7 @@ test("runtime refresh shows preservation and blocks retries after partial activa
   const app = fixture();
   await app.get("refresh").click();
   assert.equal(app.get("fields").disabled, false);
+  assert.equal(app.get("form").hidden, false);
   app.status({ enabled: false, phase: "failed", error: "Missing data disk", recovery_required: true });
   await app.get("refresh").click();
   assert.equal(app.get("fields").disabled, true);
@@ -126,4 +135,31 @@ test("runtime refresh shows preservation and blocks retries after partial activa
   assert.match(app.get("status").textContent, /search: 90.1%/);
   assert.match(app.get("status").textContent, /UDP may be lost/);
   assert.equal(app.get("fields").disabled, true);
+  assert.equal(app.get("form").hidden, true);
+});
+
+test("opening logging loads status without activating an already-configured appliance", async () => {
+  const app = fixture({ hash: "#logging", current: {
+    enabled: true, phase: "ready", services: { opensearch: "active", vector: "active" },
+    configuration: { tcp514: false, udp514: false },
+    usage_percent: { search: 2, buffers: 1 }, guardrail_level: "normal", ingest_paused: false
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(app.requests.map(request => request.action), ["runtime-status", "syslog-tls-status"]);
+  assert.match(app.get("status").textContent, /already activated/);
+  assert.match(app.get("status").textContent, /TLS 6514/);
+  assert.doesNotMatch(app.get("status").textContent, /all ingest listeners disabled/);
+  assert.equal(app.get("form").hidden, true);
+  assert.equal(app.get("fields").disabled, true);
+});
+
+test("returning to logging refreshes status and hides activation when verification fails", async () => {
+  const app = fixture();
+  await app.navigate("#logging");
+  assert.equal(app.get("form").hidden, false);
+  app.fail("Runtime manifest has drifted");
+  await app.navigate("#logging");
+  assert.equal(app.get("form").hidden, true);
+  assert.equal(app.get("fields").disabled, true);
+  assert.match(app.get("error").textContent, /manifest has drifted/);
 });

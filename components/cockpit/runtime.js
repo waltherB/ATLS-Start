@@ -6,6 +6,7 @@
   const status = element("status");
   const error = element("error");
   const refresh = element("refresh");
+  element("form").hidden = true;
 
   function plan(config) {
     if (!config)
@@ -14,20 +15,22 @@
     if (config.tcp514) listeners.push("TCP 514");
     if (config.udp514) listeners.push("UDP 514 (best effort)");
     return listeners.length ?
-      `Saved plan: ${listeners.join(", ")} on ${config.ingest_address}; senders: ` +
+      `Saved plaintext plan: ${listeners.join(", ")} on ${config.ingest_address}; senders: ` +
         (config.trusted_ingest_cidr === "0.0.0.0/0" ? "any IPv4 sender. " : `${config.trusted_ingest_cidr}. `) :
-      "Saved plan: all ingest listeners disabled. ";
+      "No plaintext TCP/UDP 514 listeners selected. Check or configure TLS 6514 below. ";
   }
 
   function showStatus(result) {
     if (typeof result.enabled !== "boolean" || typeof result.phase !== "string")
       throw new Error("Invalid runtime status");
     fields.disabled = result.enabled || result.phase !== "unconfigured" || !result.activation_available;
+    element("form").hidden = fields.disabled;
     if (result.recovery_required) {
       status.textContent = `Runtime recovery required: ${result.error || result.phase}. Do not repeat activation.`;
     } else if (result.enabled) {
       const usage = Object.entries(result.usage_percent).map(([name, value]) => `${name}: ${value.toFixed(1)}%`).join(", ");
-      status.textContent = plan(result.configuration) + `Search: ${result.services.opensearch}; Vector: ${result.services.vector}. ` +
+      status.textContent = "Logging is already activated; do not activate it again. Startup after reboot is automatic. " +
+        plan(result.configuration) + `Search: ${result.services.opensearch}; Vector: ${result.services.vector}. ` +
         `Disk guardrail: ${result.guardrail_level}. ${usage}. ` +
         (result.ingest_paused ? "PRESERVATION: ingest stopped; senders must retry. UDP may be lost." :
           "Active service state is not an end-to-end health check.");
@@ -49,9 +52,13 @@
     return response;
   }
 
-  refresh.addEventListener("click", async () => {
+  async function refreshRuntime() {
+    if (refresh.disabled) return;
     refresh.disabled = true;
+    fields.disabled = true;
+    element("form").hidden = true;
     error.textContent = "";
+    status.textContent = "Checking logging activation and disk guardrails...";
     try {
       showStatus(await hostCommand("runtime-status"));
     } catch (problem) {
@@ -61,7 +68,8 @@
     } finally {
       refresh.disabled = false;
     }
-  });
+  }
+  refresh.addEventListener("click", refreshRuntime);
 
   element("form").addEventListener("submit", async event => {
     event.preventDefault();
@@ -71,6 +79,7 @@
       return;
     }
     fields.disabled = true;
+    element("form").hidden = true;
     refresh.disabled = true;
     status.textContent = "Loading offline images and activating logging. This can take several minutes...";
     try {
@@ -109,7 +118,8 @@
     }
   }
 
-  tls("refresh").addEventListener("click", async () => {
+  async function refreshTls() {
+    if (tls("refresh").disabled) return;
     tls("refresh").disabled = true;
     tls("error").textContent = "";
     tls("fields").disabled = true;
@@ -121,7 +131,8 @@
     } finally {
       tls("refresh").disabled = false;
     }
-  });
+  }
+  tls("refresh").addEventListener("click", refreshTls);
 
   tls("form").addEventListener("submit", async event => {
     event.preventDefault();
@@ -155,4 +166,11 @@
       tls("refresh").disabled = false;
     }
   });
+
+  async function refreshPage() {
+    if (window.location.hash === "#logging")
+      await Promise.all([refreshRuntime(), refreshTls()]);
+  }
+  window.addEventListener("hashchange", refreshPage);
+  refreshPage();
 })();

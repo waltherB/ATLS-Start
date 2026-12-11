@@ -129,10 +129,13 @@
       <p id="search-error" role="alert"></p>
     </section>
     <section data-atls-page="logging" aria-labelledby="runtime-heading" hidden>
-      <h2 id="runtime-heading">Activate logging</h2>
-      <p>After preparing storage and secure search, this installs the saved configuration, local
-        search accounts, rollover and retention policies, then starts the bundled services offline.
-        Only the TCP/UDP 514 listeners selected in the saved disk plan are enabled.
+      <h2 id="runtime-heading">Logging activation and status</h2>
+      <p>A fresh appliance requires one explicit activation after storage and secure search preparation.
+        This initializes the local search accounts, rollover and retention policies, installs the saved
+        configuration, and starts the bundled services offline. Once activated, logging starts
+        automatically after reboot; do not repeat activation. Current status loads when you open this page.</p>
+      <p>Initial activation enables only the plaintext TCP/UDP 514 listeners selected in the saved disk plan.
+        Configure mutual TLS on TCP 6514 separately below, even when both plaintext listeners are disabled.
         New enabled plans accept any IPv4 sender on the selected address.
         SSH/Cockpit restrictions are unchanged; search remains loopback-only.</p>
       <p>Disk admission is checked every minute: warning at 70%, critical at 80%, ingest stops
@@ -140,10 +143,10 @@
         Stopping ingest disconnects TCP senders; UDP can be lost. Hard quotas remain enforced.
         Plaintext listener reconfiguration and search password/certificate reset are not implemented.</p>
       <button id="runtime-refresh" type="button">Check runtime and disk guardrails</button>
-      <p id="runtime-status" role="status"></p>
-      <form id="runtime-form">
+      <p id="runtime-status" role="status">Open this page to check logging activation.</p>
+      <form id="runtime-form" hidden>
         <fieldset id="runtime-fields" disabled>
-          <legend>Confirm saved logging plan</legend>
+          <legend>One-time activation of a fresh appliance</legend>
           <label for="runtime-confirmation">Type ACTIVATE LOGGING to enable the saved plan</label>
           <input id="runtime-confirmation" type="text" autocomplete="off" spellcheck="false" required>
           <button type="submit">Activate logging</button>
@@ -231,8 +234,10 @@
     </section>
     <section data-atls-page="archive" aria-labelledby="archive-heading" hidden>
       <h2 id="archive-heading">Local archive storage</h2>
-      <p>Inspect the prepared data disk's unallocated capacity before installing a local S3 archive.
-        The preview is read-only and preserves the profile's headroom.</p>
+      <p>Archive status loads when you open this page. If storage and the service are already ready,
+        no preparation or installation is needed; browse the batches below.
+        For a new installation, preview the prepared data disk's unallocated capacity, prepare archive
+        storage, then confirm service installation. The preview is read-only and preserves the profile's headroom.</p>
       <p>Archive preparation requires unallocated volume-group space after existing allocations:
         661.08 GB for small, 3,551.08 GB for medium, or 14,201.08 GB for large.
         This is free capacity, not the disk's total size. The current setup supports one PV in
@@ -241,7 +246,7 @@
       <p><strong>Preparing storage does not install the archive or enable ingestion.</strong></p>
       <button id="archive-storage-refresh" type="button">Check archive storage</button>
       <p id="archive-storage-status" role="status"></p>
-      <button id="archive-preview" type="button">Preview archive storage</button>
+      <button id="archive-preview" type="button" disabled>Preview archive storage</button>
       <p id="archive-status" role="status"></p>
       <div id="archive-prepare-controls" hidden>
         <p>Preparing archive storage creates a new logical volume and XFS filesystem on the
@@ -260,7 +265,7 @@
         an offsite backup. Retention is a target, not a capacity guarantee.</p>
       <button id="archive-service-refresh" type="button">Check archive service</button>
       <p id="archive-service-status" role="status"></p>
-      <form id="archive-install-form">
+      <form id="archive-install-form" hidden>
         <fieldset id="archive-install-fields" disabled>
           <label for="archive-retention">Archive retention in days (1-30)</label>
           <input id="archive-retention" type="number" min="1" max="30" step="1" value="30" required>

@@ -6,7 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-function fixture() {
+function fixture(options = {}) {
   const elements = new Map();
   const html = fs.readFileSync(path.join(path.dirname(process.env.ARCHIVE_JS), "index.html"), "utf8");
   for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
@@ -21,12 +21,17 @@ function fixture() {
   const calls = [];
   let plan = { schema_version: 1, mode: "preview-only", storage_ready: false,
     allocation_available: false, blockers: ["Prepare storage first"] };
-  let storage = { ready: false, phase: "unprepared" };
-  let service = { enabled: false, phase: "unconfigured", installation_available: false };
+  let storage = options.storage || { ready: false, phase: "unprepared" };
+  let service = options.service || { enabled: false, phase: "unconfigured", installation_available: false };
   let batchList = { batches: [], next_cursor: "" };
   let replay = { index: "atls-replay-" + "a".repeat(32), events: 1, batch_sha256: "b".repeat(64) };
   let failure = "";
   let submitted = null;
+  const handlers = {};
+  const window = {
+    location: { hash: options.hash || "" },
+    addEventListener(name, callback) { handlers[name] = callback; }
+  };
   const cockpit = {
     spawn(args, options) {
       assert.equal(args[0], "/usr/libexec/atls-setup");
@@ -53,7 +58,7 @@ function fixture() {
     }
   };
   vm.runInNewContext(fs.readFileSync(process.env.ARCHIVE_JS, "utf8"), {
-    document: { getElementById: id => elements.get(id) ?? null, createElement: () => ({}) }, cockpit
+    document: { getElementById: id => elements.get(id) ?? null, createElement: () => ({}) }, cockpit, window
   });
   return {
     get, calls, submitted: () => submitted,
@@ -62,6 +67,7 @@ function fixture() {
     service(value) { service = value; },
     batches(value) { batchList = value; },
     replay(value) { replay = value; },
+    navigate(hash) { window.location.hash = hash; return handlers.hashchange(); },
     fail(value) { failure = value; }
   };
 }
@@ -82,7 +88,8 @@ test("reports a read-only archive capacity preview without claiming installation
   assert.match(app.get("status").textContent, /Capacity checks passed/);
   assert.match(app.get("status").textContent, /511.00 GB/);
   assert.match(app.get("status").textContent, /allocation is unavailable/);
-  assert.deepEqual(app.calls, ["archive-storage-plan", "archive-storage-plan"]);
+  assert.deepEqual(app.calls, ["archive-storage-status", "archive-storage-plan",
+    "archive-storage-status", "archive-storage-plan"]);
 });
 
 test("browses and replays the selected batch only after confirmation", async () => {
@@ -172,11 +179,11 @@ test("requires a reviewed exact confirmation and does not claim the archive serv
     disk_serial: "disk-test", vg_free_bytes: 700e9, archive_budget_bytes: 500e9,
     archive_volume_bytes: 511e9, headroom_bytes: 150e9, additional_bytes_required: 0
   });
+  await app.get("preview").click();
   app.storage({
     ready: true, phase: "ready", service_enabled: false,
     filesystem_uuid: "12345678-1234-1234-1234-123456789abc", archive_budget_bytes: 500e9
   });
-  await app.get("preview").click();
   assert.equal(app.get("prepare-controls").hidden, false);
   assert.equal(app.get("phrase").textContent, phrase);
   app.get("confirmation").value = "wrong";
@@ -189,7 +196,8 @@ test("requires a reviewed exact confirmation and does not claim the archive serv
   assert.match(app.get("storage-status").textContent, /service and ingestion are not enabled/);
   assert.equal(app.get("prepare-controls").hidden, true);
   assert.equal(app.get("confirmation").value, "");
-  assert.deepEqual(app.calls, ["archive-storage-plan", "prepare-archive-storage"]);
+  assert.deepEqual(app.calls, ["archive-storage-status", "archive-storage-plan",
+    "prepare-archive-storage", "archive-status"]);
 });
 
 test("invalidates a reviewed plan on refresh or failure and reports recovery", async () => {
@@ -225,7 +233,8 @@ test("invalidates a reviewed plan on refresh or failure and reports recovery", a
   assert.match(app.get("storage-status").textContent, /Do not repeat/);
   await app.get("prepare").click();
   assert.deepEqual(app.calls, [
-    "archive-storage-plan", "archive-storage-status", "archive-storage-plan",
+    "archive-storage-status", "archive-storage-plan", "archive-storage-status",
+    "archive-storage-status", "archive-storage-plan",
     "prepare-archive-storage", "archive-storage-status"
   ]);
   app.storage({ ready: true, phase: "ready", service_enabled: "unexpected",
@@ -233,6 +242,40 @@ test("invalidates a reviewed plan on refresh or failure and reports recovery", a
   await app.get("storage-refresh").click();
   assert.match(app.get("error").textContent, /Invalid archive storage status/);
   assert.match(app.get("storage-status").textContent, /verification failed/);
+});
+
+test("opening archive shows an installed service without offering preparation or installation again", async () => {
+  const app = fixture({
+    hash: "#archive",
+    storage: { ready: true, phase: "ready", service_enabled: true,
+      filesystem_uuid: "12345678-1234-1234-1234-123456789abc", archive_budget_bytes: 500e9 },
+    service: { enabled: true, phase: "ready", service: "active", retention_days: 30, usage_percent: 5 }
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(app.calls, ["archive-storage-status", "archive-status"]);
+  assert.match(app.get("status").textContent, /already prepared/);
+  assert.match(app.get("service-status").textContent, /service active/);
+  assert.equal(app.get("preview").disabled, true);
+  assert.equal(app.get("install-form").hidden, true);
+  assert.equal(app.get("browse").disabled, false);
+  await app.get("preview").click();
+  assert.equal(app.calls.includes("archive-storage-plan"), false);
+});
+
+test("archive entry surfaces missing prerequisites and permits installation only when ready", async () => {
+  const app = fixture();
+  await app.navigate("#archive");
+  assert.match(app.get("storage-status").textContent, /has not been prepared/);
+  assert.equal(app.get("preview").disabled, false);
+  assert.equal(app.get("install-form").hidden, true);
+  app.service({ enabled: false, phase: "unconfigured", installation_available: true });
+  await app.navigate("#archive");
+  assert.equal(app.get("install-form").hidden, false);
+  app.fail("Storage journal cannot be verified");
+  await app.navigate("#archive");
+  assert.equal(app.get("preview").disabled, true);
+  assert.equal(app.get("install-form").hidden, true);
+  assert.match(app.get("error").textContent, /cannot be verified/);
 });
 
 test("installs only with explicit confirmation and reports recovery failures", async () => {
