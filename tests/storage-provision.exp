@@ -9,7 +9,11 @@ set work [exec mktemp -d]
 set qemu_pid ""
 set result_code [catch {
     exec qemu-img create -q -f qcow2 -F qcow2 -b $image $work/os.qcow2
-    exec qemu-img create -q -f qcow2 $work/data.qcow2 1100000000000
+    set data_bytes 1100000000000
+    if {[info exists env(ATLS_DISPOSABLE_ARCHIVE_TEST)] && $env(ATLS_DISPOSABLE_ARCHIVE_TEST) eq "yes"} {
+        set data_bytes 1500000000000
+    }
+    exec qemu-img create -q -f qcow2 $work/data.qcow2 $data_bytes
     file copy /opt/homebrew/share/qemu/edk2-arm-vars.fd $work/vars.fd
     set phases {FIRST REBOOT MISSING}
     if {[info exists env(ATLS_DISPOSABLE_DASHBOARDS_TEST)] && $env(ATLS_DISPOSABLE_DASHBOARDS_TEST) eq "yes"} {

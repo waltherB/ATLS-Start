@@ -44,6 +44,8 @@ test("shows real service states and reports and recovers from errors", async () 
   assert.match(elements.get("refresh-error").textContent, /could not be read/);
   assert.equal(elements.get("status-2").textContent, "Not installed");
   assert.equal(elements.get("refresh").disabled, false);
+  const serviceLabels = elements.get("services").children.map(row => row.children[0].textContent);
+  assert.deepEqual(serviceLabels, ["Vector", "OpenSearch", "OpenSearch Dashboards", "Local archive"]);
 
   failing = false;
   await elements.get("refresh").click();

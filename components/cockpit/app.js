@@ -4,9 +4,7 @@ const services = [
   ["Vector", "atls-vector.service"],
   ["OpenSearch", "atls-opensearch.service"],
   ["OpenSearch Dashboards", "atls-dashboards.service"],
-  ["Local archive", "atls-archive.service"],
-  ["Keycloak", "atls-keycloak.service"],
-  ["Forensic delivery", "atls-forensics.service"]
+  ["Local archive", "atls-archive.service"]
 ];
 
 function serviceState(output) {

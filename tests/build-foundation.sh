@@ -110,15 +110,15 @@ run() {
 run container
 grep -q 'registry.redhat.io/rhel10/rhel-bootc@sha256:fb2022' "$tmp/calls"
 grep -q 'localhost/atls-start-foundation:dev-arm64' "$tmp/calls"
-grep -q -- '--build-arg ATLS_ENABLE_UNQUALIFIED_ARCHIVE=0' "$tmp/calls"
+grep -q 'Local archive is included' "$tmp/stdout"
 
 : > "$tmp/calls"
-ATLS_ENABLE_UNQUALIFIED_ARCHIVE=1 run container
-grep -q -- '--build-arg ATLS_ENABLE_UNQUALIFIED_ARCHIVE=1' "$tmp/calls"
-if ATLS_ENABLE_UNQUALIFIED_ARCHIVE=2 run container; then
-    echo "Expected invalid archive test mode to be rejected" >&2
+if ATLS_ENABLE_UNQUALIFIED_ARCHIVE=1 run container; then
+    echo "Expected obsolete archive test-mode setting to be rejected" >&2
     exit 1
 fi
+grep -q 'Local archive is now standard' "$tmp/stderr"
+! grep -Eq '^(save|build|run) ' "$tmp/calls"
 
 : > "$tmp/calls"
 run qcow2

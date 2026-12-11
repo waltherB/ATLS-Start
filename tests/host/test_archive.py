@@ -153,8 +153,6 @@ class ArchiveTests(unittest.TestCase):
                                          tcp514=True, udp514=False, ingest_address="192.0.2.1",
                                          trusted_ingest_cidr="0.0.0.0/0")
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_SERVICE_STATE", root / "service.json"))
-            stack.enter_context(mock.patch.object(setup, "ARCHIVE_INSTALLATION_QUALIFIED", False))
-            stack.enter_context(mock.patch.object(setup, "ARCHIVE_INSTALLATION_TEST_MODE", True))
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_PRIVATE", root / "archive"))
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_VECTOR_OVERRIDE", root / "vector.conf"))
             stack.enter_context(mock.patch.object(setup, "ETC", root / "etc"))
@@ -190,7 +188,7 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(setup.SetupError, "already exists"):
                 setup.install_archive({"confirmation": "INSTALL ARCHIVE", "retention_days": 30})
 
-    def test_test_mode_reports_installation_availability_without_claiming_qualification(self) -> None:
+    def test_standard_build_offers_archive_only_after_storage_and_logging_are_ready(self) -> None:
         config = {
             "profile": "small", "data_disk": "/dev/vdb", "retention_days": 7,
             "tcp514": True, "udp514": False, "ingest_address": "192.0.2.1",
@@ -202,37 +200,46 @@ class ArchiveTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
             root = Path(work)
-            stack.enter_context(mock.patch.object(setup, "ARCHIVE_INSTALLATION_QUALIFIED", False))
-            stack.enter_context(mock.patch.object(setup, "ARCHIVE_INSTALLATION_TEST_MODE", True))
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_SERVICE_STATE", root / "service.json"))
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_PRIVATE", root / "archive"))
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_VECTOR_OVERRIDE", root / "vector.conf"))
             stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
-            stack.enter_context(mock.patch.object(setup, "archive_storage_status", return_value={"ready": True}))
-            stack.enter_context(mock.patch.object(setup, "runtime_status", return_value=runtime))
+            storage = stack.enter_context(mock.patch.object(
+                setup, "archive_storage_status", return_value={"ready": False}))
+            running = stack.enter_context(mock.patch.object(setup, "runtime_status", return_value=runtime))
+            self.assertFalse(setup.archive_status()["installation_available"])
+            running.assert_not_called()
+            storage.return_value = {"ready": True}
             self.assertEqual(setup.archive_status(), {
                 "enabled": False, "phase": "unconfigured", "installation_available": True,
-                "test_mode": True,
             })
+            for phase, active in (("preservation", "active"), ("ready", "inactive")):
+                running.return_value = {**runtime, "phase": phase, "services": {"vector": active}}
+                self.assertFalse(setup.archive_status()["installation_available"])
 
-    def test_unqualified_installation_is_unavailable_without_side_effects(self) -> None:
+    def test_archive_cannot_install_without_confirmed_healthy_prerequisites(self) -> None:
         with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
             root = Path(work)
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_SERVICE_STATE", root / "service.json"))
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_PRIVATE", root / "archive"))
             stack.enter_context(mock.patch.object(setup, "ARCHIVE_VECTOR_OVERRIDE", root / "vector.conf"))
-            stack.enter_context(mock.patch.object(setup, "ARCHIVE_INSTALLATION_QUALIFIED", False))
-            stack.enter_context(mock.patch.object(setup, "ARCHIVE_INSTALLATION_TEST_MODE", False))
             stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
+            stack.enter_context(mock.patch.object(setup, "archive_storage_status", return_value={"ready": False}))
             run = stack.enter_context(mock.patch.object(setup, "command"))
             self.assertEqual(setup.archive_status(), {
                 "enabled": False, "phase": "unconfigured", "installation_available": False,
-                "qualification_required": True, "test_mode": False,
             })
-            with self.assertRaisesRegex(setup.SetupError, "until appliance qualification"):
+            with self.assertRaisesRegex(setup.SetupError, "confirmation"):
+                setup.install_archive({"confirmation": "", "retention_days": 30})
+            run.assert_not_called()
+            original_open = os.open
+            stack.enter_context(mock.patch.object(setup.os, "open", side_effect=lambda path, flags, mode=0o777:
+                original_open(root / "lock" if path == "/run/atls-setup.lock" else path, flags, mode)))
+            with self.assertRaisesRegex(setup.SetupError, "Prepare archive storage and activate logging"):
                 setup.install_archive({"confirmation": "INSTALL ARCHIVE", "retention_days": 30})
             run.assert_not_called()
-            self.assertEqual(list(root.iterdir()), [])
+            self.assertFalse((root / "service.json").exists())
+            self.assertFalse((root / "archive").exists())
 
     def test_replay_checks_etag_and_journals_partial_failure(self) -> None:
         with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:

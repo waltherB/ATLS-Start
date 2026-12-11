@@ -2,7 +2,6 @@
 import base64
 import hashlib
 import os
-import platform
 import secrets
 import socket
 import subprocess
@@ -18,11 +17,12 @@ from botocore.config import Config
 from botocore.exceptions import ClientError, ConnectionClosedError, EndpointConnectionError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from components.host import atls_archive
+from components.host import atls_archive, atls_platform
 
 
-IMAGE = "docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d"
-VECTOR_IMAGE = "docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+IMAGES = atls_platform.IMAGE_IDS[atls_platform.architecture()]
+IMAGE = IMAGES["rustfs"]
+VECTOR_IMAGE = IMAGES["vector"]
 NAME = "atls-rustfs-qualification-" + uuid.uuid4().hex[:12]
 
 
@@ -163,8 +163,8 @@ def check_vector_archive(work, endpoint, s3, writer_access, writer_secret):
 def main():
     if not __debug__:
         raise RuntimeError("Run without Python optimization so qualification assertions are enforced")
-    if os.geteuid() == 0 or platform.machine() not in ("aarch64", "arm64"):
-        raise RuntimeError("Run as a non-root user on an ARM64 Podman host")
+    if os.geteuid() == 0:
+        raise RuntimeError("Run as a non-root user on a native ARM64 or AMD64 Podman host")
     access = "atls" + secrets.token_hex(8)
     secret = secrets.token_hex(24)
     writer_access = "writer" + secrets.token_hex(8)
@@ -192,6 +192,7 @@ def main():
                 "--userns=keep-id", "--user", f"{os.getuid()}:{os.getgid()}",
                 "--security-opt", "label=disable", "--read-only", "--cap-drop=all",
                 "--security-opt", "no-new-privileges",
+                "--memory=768m", "--pids-limit=1024",
                 "--tmpfs", "/logs:rw,size=16m,mode=0777",
                 "--tmpfs", "/tmp:rw,size=16m,mode=1777",
                 "-p", "127.0.0.1::9000",

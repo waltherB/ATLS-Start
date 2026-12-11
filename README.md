@@ -6,6 +6,70 @@ deployed to customers. See
 The [production checklist](PRODUCTION-CHECKLIST.md) tracks the remaining version 1
 release work.
 
+Version 1 targets a **single host on ARM64 or AMD64**, with local accounts,
+logging, search, Dashboards, and **local archive included in standard images**.
+Forensic protection and Keycloak integration are deferred to version 2.
+Local archive is not an independent backup, WORM storage, or high availability.
+Including a feature does not qualify it for customer data.
+
+### Current single-host v1 candidates (2026-12-11)
+
+Fresh QCOW2 candidates are available on the designated AMD64 test host:
+
+- `/var/lib/libvirt/images/atls-start-arm64-v1-20261211-1053.qcow2`
+- `/var/lib/libvirt/images/atls-start-amd64-v1-20261211-1053.qcow2`
+
+Both are owned by `qemu:qemu`, mode `0600`, and passed QCOW2 integrity checks.
+Their actual GPT root partitions are exactly 80 GiB. The ARM64 image is also
+available locally at
+`output/atls-single-host-v1-20261211-1053/arm64/qcow2/disk.qcow2`.
+SHA-256:
+
+```text
+bda4f64fec6d98aaa09ec656fe0498a25605dc5c485157d1adb158ce501b886c  ARM64
+e2bae1d6a8185b805f8b9a0a44721007756864dcc96c341ed4aa1a8bd914f139  AMD64
+```
+
+Use fresh UEFI VMs with 4 vCPUs, 16 GiB RAM, and an empty separate data disk
+for the small profile. A 1.5 TB sparse data disk passed the installed ARM64
+archive test; the storage preview remains authoritative for capacity.
+Complete console enrollment, then explicitly prepare storage and search,
+activate logging, allocate archive storage, and confirm archive installation
+in Cockpit. Including archive does not automatically erase or format a disk.
+These images are not an in-place upgrade or a customer-qualified release.
+
+Verification performed:
+
+- 91 host unit tests passed on each native Linux architecture, and 26 Cockpit
+  logic tests passed. Real Podman build-context checks passed on both architectures.
+- Both foundation builds generated Cockpit and archive services successfully.
+  Shipped setup, enrollment, and UI files matched the current source, without
+  AppleDouble Quadlets, the obsolete archive-test marker, or private test units.
+- Fresh enrollment and password-authenticated Cockpit, shell/browser assets,
+  and the archive-standard v1 interface passed on both QCOW2 architectures.
+  ARM64 also compared the served TLS certificate to the full console fingerprint.
+  The macOS Expect login harness exited early; these checks used a separate
+  raw-serial driver on ARM64 and QMP keyboard input on AMD64.
+- Native ARM64 and AMD64 component tests passed authenticated local S3,
+  restricted writer permissions, raw Vector archiving, buffered recovery after
+  an archive outage and Vector crash, and restart persistence.
+- A separate, never-shipped ARM64 test image exercised the unchanged application
+  with 4 vCPUs, 16 GiB RAM, a disposable 1.5 TB disk, and SELinux enforcing.
+  Confirmed storage/search/runtime setup, archive installation, raw ingest,
+  isolated replay without changing the live write alias, outage/Vector restart,
+  offline reboot, and missing-disk blocking passed. It did not attach host disks.
+
+AMD64 built from its pinned RHEL base with package installation. ARM64 package
+metadata downloads returned HTTP 403, so its build reused the exact previously
+installed package layer
+`50d16d1a8c89457f035ba3bef6d83782fecc959e9d5fce9fb3eb7d44ef152ad2`
+and rebuilt the current application offline. This does not establish package
+freshness or resolve RPM entitlement. AMD64 full-appliance archive integration,
+production hypervisors, installed TLS syslog, rotation/recovery of internal
+certificates and credentials, independent backup/restore, upgrade/rollback,
+measured capacity, disk exhaustion, and abrupt power loss remain release gates.
+Earlier preview artifacts and their limitations below are historical.
+
 The image includes local-console administrator enrollment, key-only remote SSH,
 an offline-bundled non-root Cockpit web container, and an ATLS setup/status
 page. Host packages `cockpit-bridge` and `cockpit-system` provide the bridge and
@@ -48,7 +112,7 @@ installation requires inspection, not a blind retry. This is not a qualified
 recovery procedure or an upgrade path for the existing v6 appliance.
 Production delivery guarantees, disk exhaustion, and power-loss recovery remain
 unqualified. Optional modules
-are not implemented.
+such as forensic delivery and Keycloak are deferred to version 2.
 
 ### Health and alerts
 
@@ -143,19 +207,22 @@ Set `ATLS_OUTPUT_ROOT` to use a separate output tree. A rootless foundation buil
 must be exported with `podman save` and imported with rootful `podman load`
 before rootful disk conversion; the two Podman image stores are separate.
 
-To build a disposable archive test image, explicitly opt in when building the
-foundation, then convert that same rootful image:
+Local archive needs no build-time opt-in. Build the foundation and convert that
+same rootful image (native builders are required for each architecture):
 
 ```sh
-sudo env ATLS_ENABLE_UNQUALIFIED_ARCHIVE=1 bash scripts/build-foundation container
-sudo env ATLS_OUTPUT_ROOT="$PWD/output/archive-test-v1" bash scripts/build-foundation qcow2
+sudo bash scripts/build-foundation container
+sudo env ATLS_OUTPUT_ROOT="$PWD/output/single-host-v1" bash scripts/build-foundation qcow2
 ```
 
 The QCOW2 is written to
-`output/archive-test-v1/arm64-qcow2/qcow2/disk.qcow2` on an ARM64 builder.
-This image enables the unqualified archive installer and ingestion workflow for
-disposable testing only; it is not customer-ready. The normal build remains
-disabled by default, and this opt-in does not mark the feature qualified.
+`output/single-host-v1/arm64-qcow2/qcow2/disk.qcow2` on an ARM64 builder,
+or the corresponding `amd64-qcow2` directory on AMD64.
+The obsolete `ATLS_ENABLE_UNQUALIFIED_ARCHIVE` variable is rejected; remove it.
+Archive storage preparation and installation still require separate explicit
+confirmation after logging is active. Until the release gates pass, use
+disposable test data only. Foundation builds verify that the installed Quadlets
+generate both Cockpit and archive services before producing an image.
 Remove or move only the specific unwanted directory before retrying. The AMD64
 ISO installer is experimental and can erase the selected OS disk. Test only with
 disposable disks; never attach disks containing valuable data. Attach exactly one
@@ -426,10 +493,9 @@ and writes outside its assigned prefix. A separate disposable Vector test stored
 compressed raw envelopes and recovered one buffered event after an S3 outage and
 Vector crash. A separate disposable OpenSearch test replayed a synthetic raw
 envelope into a new isolated index without attaching a write alias. These are
-component tests, not an end-to-end appliance qualification. Experimental source
-includes an installer, archive browsing and replay, but installation is disabled
-in regular builds. An explicitly marked test build can enable installation and
-ingestion for disposable testing only; this does not qualify the appliance.
+component tests, not an end-to-end appliance qualification. Standard builds
+include confirmed installation, archive browsing and replay. No special
+test-build marker is required; this does not qualify the appliance.
 Lifecycle expiry, storage exhaustion, reboot and crash recovery, certificate
 rotation, replay access and appliance integration remain unqualified. The
 loopback archive certificate currently expires after 397 days and has no rotation
@@ -466,20 +532,26 @@ conditionally creates an object, and reads back its exact version to verify its
 SHA-256 and retention. It is not connected to ingestion or a delivery ledger;
 it does not yet provide an installable forensic service.
 
-Cockpit can verify and save a forensic S3 connection without writing to the
-bucket. It requires HTTPS, credentials with permission to read bucket versioning
-and Object Lock configuration, and an existing bucket whose default is exactly
-30-day COMPLIANCE retention. A custom CA may be supplied. The appliance stores
-the credentials in a root-only file; the status does not return them. Checking
-or saving this connection does not activate ingestion protection, install an
-archive, or verify object delivery. It is available in newly built images only.
+Forensic protection and Keycloak are deferred to version 2. Version 1 does not
+load the forensic client, request destination credentials, or expose forensic
+preparation/status through the setup CLI. Experimental verifier helpers remain
+in the source for future development; they are not an installed forensic service.
 
-To repeat the isolated test on a non-root ARM64 Podman host with OpenSSL and
-`boto3` installed in a Python environment, pull the pinned test images first:
+To repeat the isolated test on a non-root native ARM64 or AMD64 Podman host with
+OpenSSL and `boto3` installed in a Python environment, pull the pinned native
+images first. For ARM64:
 
 ```sh
 podman pull docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d
 podman pull docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25
+python tests/host/rustfs_security.py
+```
+
+For AMD64, use these images with the same test:
+
+```sh
+podman pull docker.io/rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774
+podman pull docker.io/timberio/vector@sha256:73f0cd0e2c52f5d1f7bad12b1f3f2e9dbb375b469eec8c77fb5ae35c58a8a6d2
 python tests/host/rustfs_security.py
 ```
 
@@ -498,7 +570,7 @@ It uses a disposable in-memory OpenSearch data volume. The replay primitive
 validates gzip and envelope structure and calculates a batch hash; that hash
 does not authenticate the stored object. Incomplete replay leaves its separate
 index for inspection. Replay indexes do not currently have an automatic cleanup
-policy or a Cockpit workflow.
+policy or a Cockpit cleanup workflow.
 
 `preview` returns `schema_version: 1`, `mode: "preview-only"`, normalized
 configuration, proposed budgets/thresholds, the freshly inspected disk identity,
@@ -725,6 +797,14 @@ the CA fingerprint survive reboot, and verification fails with the data disk
 removed. Enable `ATLS_DISPOSABLE_SEARCH_TEST=yes` alongside the storage-test
 environment flag in the private test unit to include these checks. Never ship
 that automatically executing root-test image.
+
+The private storage fixture can also exercise standard archive installation,
+raw ingest, isolated replay, archive outage with Vector restart, offline reboot,
+and missing-disk blocking. Set `ATLS_DISPOSABLE_ARCHIVE_TEST=yes` together with
+the storage, search, and runtime test flags in its private test unit; supply the
+same archive flag when invoking the storage harness so it creates a 1.5 TB
+disposable sparse data disk. It must not contain the obsolete archive-test-mode
+marker. Never ship this private root-test image or attach a real data disk.
 
 New search journals use version 2 and include the retention artifacts. Version-1
 credential bundles remain verifiable without being rewritten; their status

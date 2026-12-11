@@ -1,10 +1,11 @@
 # ATLS Start: portable log appliance
 
-Status: architecture and implementation plan with an ARM64 logging development
+Status: architecture and implementation plan with ARM64 and AMD64 logging development
 preview; not customer-ready.
 Prepared 2026-12-03. RHEL means Red Hat Enterprise Linux 10.
 
-The current ARM64 QCOW2 supports serial-console enrollment of `atlsadmin`,
+The current QCOW2 candidates support console enrollment of `atlsadmin`
+(serial on ARM64, graphical on AMD64),
 key-only remote SSH, and password-authenticated containerized Cockpit on
 management TCP 9090. Cockpit is bundled offline, runs as a dedicated non-root
 container account with an ephemeral home, and connects to the host bridge using
@@ -12,7 +13,8 @@ loopback SSH with pinned host keys. Host `cockpit-system` supplies the browser
 shell; native `cockpit-ws` is excluded. The selected IPv4/CIDR restrict management
 access; the DHCP address must remain stable. Console enrollment does not activate
 logging services or create search accounts. See [README.md](README.md) for the
-verified image, setup instructions, and qualification limits. AMD64 is deferred.
+verified images, setup instructions, and qualification limits. Native container
+builds and emulated VM checks do not qualify the intended production hypervisors.
 
 The v6 image adds a read-only Cockpit planner and explicitly confirmed
 dedicated-disk preparation. The latter creates LVM-isolated XFS search/buffer
@@ -48,10 +50,10 @@ optional remote AI requires connectivity to the configured API endpoint.
 - ISO installer, QCOW2, and VMDK deliverable targets.
 - Application containers managed by Podman Quadlets, not Kubernetes or Compose.
 - Cockpit is the only supported configuration interface.
-- Level 1: Vector ingest, OpenSearch, OpenSearch Dashboards, and guardrails.
-- Optional modules: local S3 archive, Keycloak/AD authentication, forensic S3,
-  and an OpenAI-compatible log-analysis assistant.
-- Ship local S3 support in the appliance release; enable and size it in Cockpit.
+- Version 1: Vector ingest, OpenSearch, OpenSearch Dashboards, local S3 archive,
+  and guardrails, on one host. Size and explicitly enable services in Cockpit.
+- Version 2: Keycloak/AD authentication and forensic S3 protection.
+- A remote OpenAI-compatible log-analysis assistant remains future work.
 - Local-first operation, with optional offsite forensic delivery.
 - First boot: expose Cockpit only on the configured management network;
   leave Dashboards and all ingest listeners disabled until setup. The administrator enrolls
@@ -398,8 +400,10 @@ archive filesystem plus profile headroom: 661.08 GB (small), 3,551.08 GB
 from the total raw-disk minimums in the profile table. A 1.1 TB disk does not
 guarantee the required space remains after existing allocations; the preview's
 shortfall is authoritative. The supported layout is a single PV in `atls_data`.
-An explicit development-test build may enable archive installation and ingestion
-without changing this qualification status; use disposable data only.
+The single-host v1 scope includes local archive in standard ARM64 and AMD64
+builds, with explicit storage and installation confirmation. This does not change
+its qualification status; use disposable data until the release gates pass.
+Forensic protection and Keycloak integration are deferred to version 2.
 
 Use a private S3 endpoint with TLS, dedicated buckets, least-privilege service
 identities, lifecycle configuration, and bounded multipart-upload cleanup.

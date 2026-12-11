@@ -104,12 +104,29 @@ class RuntimeTests(unittest.TestCase):
     def test_storage_verification_failure_stops_ingest_and_is_durable(self) -> None:
         with contextlib.ExitStack() as stack:
             directory, command = self.fixture(stack)
-            setup.save_runtime({"schema_version": 1, "phase": "ready"})
+            setup.save_runtime({"schema_version": 1, "phase": "ready", "configuration": configuration()})
             stack.enter_context(mock.patch.object(setup, "runtime_configuration", side_effect=setup.SetupError("Missing data disk")))
+            ingress = stack.enter_context(mock.patch.object(setup, "ingress"))
             with self.assertRaisesRegex(setup.SetupError, "Missing data disk"):
                 setup.guard_runtime(boot=True)
             self.assertEqual(json.loads((directory / "runtime.json").read_text())["phase"], "failed")
             command.assert_called_once_with(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+            ingress.assert_called_once_with(configuration(), False)
+
+    def test_guard_failure_closes_ingress_and_journals_even_if_stopping_vector_fails(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command = self.fixture(stack)
+            setup.save_runtime({"schema_version": 1, "phase": "ready", "configuration": configuration()})
+            stack.enter_context(mock.patch.object(
+                setup, "runtime_configuration", side_effect=setup.SetupError("Archive storage is missing")))
+            command.side_effect = setup.SetupError("Vector stop timed out")
+            ingress = stack.enter_context(mock.patch.object(setup, "ingress"))
+            with self.assertRaisesRegex(setup.SetupError, "Archive storage is missing.*Vector stop timed out"):
+                setup.guard_runtime()
+            ingress.assert_called_once_with(configuration(), False)
+            record = json.loads((directory / "runtime.json").read_text())
+            self.assertEqual(record["phase"], "failed")
+            self.assertIn("Vector stop timed out", record["error"])
 
     def test_bootstrap_is_nonroot_and_removes_temporary_admin_secrets_even_on_failure(self) -> None:
         for failed in (False, True):

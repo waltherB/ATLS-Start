@@ -42,9 +42,8 @@ builder_image="registry.redhat.io/rhel10/bootc-image-builder@sha256:$builder_dig
 image="localhost/atls-start-foundation:dev-$arch"
 
 if [[ $kind == container ]]; then
-    archive_test_mode=${ATLS_ENABLE_UNQUALIFIED_ARCHIVE:-0}
-    [[ $archive_test_mode == 0 || $archive_test_mode == 1 ]] || fail \
-        "ATLS_ENABLE_UNQUALIFIED_ARCHIVE must be 0 or 1"
+    [[ ! ${ATLS_ENABLE_UNQUALIFIED_ARCHIVE+x} ]] || fail \
+        "Local archive is now standard; remove ATLS_ENABLE_UNQUALIFIED_ARCHIVE"
     mkdir -p "$project_dir/.cache/images"
     [[ -d "$project_dir/.cache/s3-wheels" ]] || fail \
         "download the pinned S3 wheels into .cache/s3-wheels as described in README.md"
@@ -71,13 +70,10 @@ if [[ $kind == container ]]; then
         [[ -s $archive ]] || fail "$application image export did not produce an offline archive"
     done
     podman build --build-arg "BASE_IMAGE=$base_image" --build-arg "ATLS_ARCH=$arch" \
-        --build-arg "ATLS_ENABLE_UNQUALIFIED_ARCHIVE=$archive_test_mode" \
         --file "$project_dir/Containerfile" --tag "$image" "$project_dir"
     printf '\nBuilt development foundation: %s\n' "$image"
     printf 'This image is not an operational log appliance.\n'
-    if [[ $archive_test_mode == 1 ]]; then
-        printf 'Unqualified archive installation is enabled for disposable testing only.\n'
-    fi
+    printf 'Local archive is included; storage preparation and installation require explicit confirmation.\n'
     exit 0
 fi
 

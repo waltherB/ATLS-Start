@@ -1,7 +1,6 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 ARG ATLS_ARCH=arm64
-ARG ATLS_ENABLE_UNQUALIFIED_ARCHIVE=0
 
 LABEL org.opencontainers.image.title="ATLS Start bootc foundation"
 LABEL org.opencontainers.image.description="Development-only OS foundation; not a logging appliance"
@@ -20,11 +19,6 @@ COPY components/quadlet/ /usr/share/containers/systemd/
 COPY components/vector/ /usr/share/atls/vector/
 COPY components/opensearch/ /usr/share/atls/opensearch/
 COPY components/host/ /usr/share/atls/host/
-RUN case "$ATLS_ENABLE_UNQUALIFIED_ARCHIVE" in \
-        0) ;; \
-        1) install -m 0644 /dev/null /usr/share/atls/archive-test-mode ;; \
-        *) echo "ATLS_ENABLE_UNQUALIFIED_ARCHIVE must be 0 or 1" >&2; exit 1 ;; \
-    esac
 COPY .cache/images/cockpit-${ATLS_ARCH}.oci /usr/share/atls/images/cockpit-${ATLS_ARCH}.oci
 COPY .cache/images/opensearch-${ATLS_ARCH}.oci /usr/share/atls/images/opensearch-${ATLS_ARCH}.oci
 COPY .cache/images/vector-${ATLS_ARCH}.oci /usr/share/atls/images/vector-${ATLS_ARCH}.oci
@@ -55,3 +49,10 @@ RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll &&
         /usr/lib/systemd/system/sshd.service.d/10-atls-enrollment.conf && \
     systemctl enable atls-enroll.service atls-runtime.service atls-guardrails.timer atls-health.timer \
         atls-dashboards-start.service atls-certificates-renew.timer
+
+RUN mkdir /run/atls-quadlet-check && \
+    QUADLET_UNIT_DIRS=/usr/share/containers/systemd \
+        /usr/lib/systemd/system-generators/podman-system-generator --no-kmsg-log /run/atls-quadlet-check && \
+    test -s /run/atls-quadlet-check/atls-cockpit.service && \
+    test -s /run/atls-quadlet-check/atls-archive.service && \
+    rm -rf /run/atls-quadlet-check

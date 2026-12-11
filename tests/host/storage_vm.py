@@ -250,6 +250,92 @@ def runtime_reboot() -> None:
     print("RUNTIME-VM-REBOOT-PASSED", flush=True)
 
 
+def archive_first_boot(config: dict) -> None:
+    import atls_archive
+    import atls_setup
+
+    if Path("/usr/share/atls/archive-test-mode").exists():
+        raise RuntimeError("Archive qualification must exercise a standard build without a test marker")
+    plan = api("archive-storage-plan")
+    if not plan["allocation_available"]:
+        raise RuntimeError(f"Archive allocation is blocked: {plan}")
+    request = {"preview_id": plan["preview_id"], "confirmation": plan["confirmation_phrase"]}
+    if not api("prepare-archive-storage", request)["ready"]:
+        raise RuntimeError("Archive storage did not become ready")
+    installed = api("install-archive", {"confirmation": "INSTALL ARCHIVE", "retention_days": 30})
+    if not installed["enabled"] or installed["service"] != "active":
+        raise RuntimeError(f"Standard archive installation failed: {installed}")
+
+    def wait_batch(message: str) -> dict:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            for batch in api("archive-batches", {"cursor": ""})["batches"]:
+                response = atls_setup.archive_client().get_object(
+                    Bucket=atls_setup.ARCHIVE_BUCKET, Key=batch["key"], IfMatch=batch["etag"])
+                try:
+                    events = atls_archive.decode_batch(response["Body"].read())
+                finally:
+                    response["Body"].close()
+                if any(base64.b64decode(event["original_payload_base64"]).endswith(message.encode())
+                       for event in events):
+                    return batch
+            time.sleep(2)
+        raise RuntimeError(f"Installed archive did not preserve the raw message {message}")
+
+    first = "archive-v1-before-outage"
+    send_from_namespace("atls-sender-18", config["ingest_address"], "tcp", first)
+    batch = wait_batch(first)
+    alias_before = search_request("GET", "_alias/atls-logs-write")
+    result = api("replay-archive", {
+        "key": batch["key"], "etag": batch["etag"], "confirmation": "REPLAY ARCHIVE",
+    })
+    index = result["index"]
+    search_request("POST", f"{index}/_refresh")
+    replayed = search_request("GET", f"{index}/_search")
+    if not any(base64.b64decode(hit["_source"]["original_payload_base64"]).endswith(first.encode())
+               for hit in replayed["hits"]["hits"]):
+        raise RuntimeError("Replay did not retain the original raw payload")
+    if search_request("GET", "_alias/atls-logs-write") != alias_before:
+        raise RuntimeError("Archive replay changed the live log write alias")
+    print("ARCHIVE-VM-INSTALL-INGEST-REPLAY-PASSED", flush=True)
+
+    run(["/usr/bin/systemctl", "stop", "atls-archive.service"])
+    second = "archive-v1-during-outage"
+    send_from_namespace("atls-sender-18", config["ingest_address"], "tcp", second)
+    time.sleep(5)
+    run(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+    run(["/usr/bin/systemctl", "start", "atls-archive.service"])
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            with atls_archive.s3_errors():
+                atls_setup.archive_client().list_buckets()
+            break
+        except atls_archive.ArchiveError as error:
+            if time.monotonic() >= deadline:
+                raise
+            print(f"Waiting for archive restart: {error}", flush=True)
+            time.sleep(1)
+    run(["/usr/bin/systemctl", "start", "atls-vector.service"])
+    wait_batch(second)
+    fixture = Path("/var/lib/atls-archive-test.json")
+    fixture.write_text(json.dumps({"index": index, "key": batch["key"]}))
+    fixture.chmod(0o600)
+    print("ARCHIVE-VM-OUTAGE-RESTART-PASSED", flush=True)
+
+
+def archive_reboot() -> None:
+    result = api("archive-status")
+    if not result["enabled"] or result["service"] != "active":
+        raise RuntimeError(f"Archive did not start after reboot: {result}")
+    fixture = json.loads(Path("/var/lib/atls-archive-test.json").read_text())
+    if fixture["key"] not in {batch["key"] for batch in api("archive-batches", {"cursor": ""})["batches"]}:
+        raise RuntimeError("Archive object did not survive reboot")
+    if search_request("GET", f'{fixture["index"]}/_count')["count"] < 1:
+        raise RuntimeError("Isolated replay index did not survive reboot")
+    print("ARCHIVE-VM-REBOOT-PASSED", flush=True)
+
+
 def main() -> None:
     if os.environ.get("ATLS_DISPOSABLE_STORAGE_TEST") != "yes" or not Path("/run/ostree-booted").exists():
         raise RuntimeError("Run only inside the purpose-built disposable bootc storage test VM")
@@ -257,8 +343,11 @@ def main() -> None:
     current = phase.read_text().strip() if phase.exists() else "new"
     test_search = os.environ.get("ATLS_DISPOSABLE_SEARCH_TEST") == "yes"
     test_runtime = os.environ.get("ATLS_DISPOSABLE_RUNTIME_TEST") == "yes"
+    test_archive = os.environ.get("ATLS_DISPOSABLE_ARCHIVE_TEST") == "yes"
     if test_runtime and not test_search:
         raise RuntimeError("Runtime qualification requires search qualification")
+    if test_archive and not test_runtime:
+        raise RuntimeError("Archive qualification requires runtime qualification")
     fingerprint = Path("/var/lib/atls-search-test-fingerprint")
     inventory = api("inventory")
     disks = [disk for disk in inventory["disks"] if disk["serial"] == "ATLS-STORAGE-TEST"]
@@ -335,6 +424,8 @@ def main() -> None:
             raise RuntimeError("Storage preparation activated application enrollment")
         if test_runtime:
             runtime_first_boot(config, passwords)
+        if test_archive:
+            archive_first_boot(config)
         phase.write_text("prepared")
         print("STORAGE-VM-FIRST-PASSED", flush=True)
     elif current == "prepared":
@@ -349,6 +440,8 @@ def main() -> None:
             print("SEARCH-VM-REBOOT-PASSED", flush=True)
         if test_runtime:
             runtime_reboot()
+        if test_archive:
+            archive_reboot()
         if os.environ.get("ATLS_DISPOSABLE_DASHBOARDS_TEST") == "yes":
             journal = Path("/var/lib/atls/setup/dashboards.json")
             original = journal.read_text()
@@ -396,6 +489,10 @@ def main() -> None:
                 raise RuntimeError("Missing data disk was not reported as requiring runtime recovery")
             if os.environ.get("ATLS_DISPOSABLE_DASHBOARDS_TEST") == "yes":
                 run(["/usr/bin/systemctl", "is-active", "--quiet", "atls-dashboards.service"], expected=3)
+            if test_archive:
+                run(["/usr/bin/systemctl", "is-active", "--quiet", "atls-archive.service"], expected=3)
+                run(["/usr/libexec/atls-setup", "archive-status"], expected=2)
+                print("ARCHIVE-VM-MISSING-PASSED", flush=True)
             print("RUNTIME-VM-MISSING-PASSED", flush=True)
         print("STORAGE-VM-MISSING-PASSED", flush=True)
     else:

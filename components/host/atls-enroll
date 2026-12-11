@@ -153,6 +153,7 @@ install -d -m 0755 /etc/containers/systemd/atls-cockpit.container.d
 printf '[Container]\nExec=/container/label-run --address %s --port 9090\n' "$management_ip" \
     > /etc/containers/systemd/atls-cockpit.container.d/10-listen.conf
 systemctl daemon-reload
+systemctl cat atls-cockpit.service >/dev/null
 systemctl enable sshd.service
 install -d -m 0755 /etc/issue.d
 printf '\nATLS development: https://%s:9090/ (user atlsadmin)\n\n' "$management_ip" \

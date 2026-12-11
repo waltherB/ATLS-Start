@@ -5,6 +5,14 @@ Complete it using a named release candidate and record the test results,
 environment, date, and any approved exceptions for each item.
 Do not use the development preview for customer data.
 
+## Version 1 scope
+
+- One host, ARM64 or AMD64, delivered as a QCOW2 for the current test targets.
+- Local accounts, logging, search, Dashboards, and local archive in standard builds.
+- Explicit confirmation remains mandatory for disk erasure and service installation.
+- Forensic protection and Keycloak integration are version 2 work, not v1 gates.
+- No clustering or high availability. Local archive is not an independent backup.
+
 ## Proposed pilot targets
 
 - VMware on AMD64: installer ISO, small profile, 80 GB OS disk.
@@ -28,6 +36,24 @@ ARM64 KVM. An ARM64 KVM test target remains to be identified.
 
 ### Preliminary evidence
 
+- 2026-12-11: single-host v1 QCOW2 candidates include archive in standard builds,
+  with forensic/Keycloak interfaces deferred. Native ARM64 and AMD64 each passed
+  91 host unit tests, real build-context checks, and foundation Quadlet generation;
+  26 Cockpit logic tests passed. Both QCOW2s passed integrity checks, contain an
+  exactly 80 GiB root partition, and passed fresh enrollment and authenticated
+  Cockpit/shell/ATLS asset checks. ARM64 used an exact cached package layer after
+  Red Hat CDN HTTP 403; RPM entitlement and package freshness are unresolved.
+- 2026-12-11: native local S3/Vector integration passed on both architectures,
+  including restricted writer permissions, original raw envelopes, buffering
+  through an S3 outage and Vector crash, and restart persistence. These rootless
+  component tests disable SELinux labels on their disposable bind mounts.
+- 2026-12-11: a private ARM64 bootc test image with the same application, 4 vCPUs,
+  16 GiB RAM, a disposable 1.5 TB disk, and SELinux enforcing passed confirmed
+  storage/search/runtime setup and standard archive installation. Raw ingest,
+  isolated replay preserving the live write alias, archive outage with Vector
+  restart, offline reboot, and missing-disk blocking passed. No host disk or
+  existing appliance was provisioned. This does not qualify AMD64's full archive
+  workflow, ARM64 KVM, production workloads, disk exhaustion, or abrupt power loss.
 - 2026-12-10: the build-wrapper regression tests passed on macOS ARM64 for
   source commit `92cb3ea`. This does not build or validate an installer.
 - 2026-12-10: the isolated ARM64 Vector TLS framing and certificate-rejection
@@ -173,8 +199,9 @@ ARM64 KVM. An ARM64 KVM test target remains to be identified.
   cannot consume OS or search storage and that backpressure is visible.
 - [ ] Implement and test rotation and recovery of archive credentials and its
   loopback certificate; the current certificate expires after 397 days.
-- [ ] Enable the archive in standard builds only after its qualification gates
-  pass. The current archive test-mode marker is not production approval.
+- [ ] Qualify archive installation, ingest, browsing, and replay from the standard
+  ARM64 and AMD64 QCOW2 images. Archive is included without a test-mode marker;
+  build availability is not production approval.
 
 ## Security and operations
 

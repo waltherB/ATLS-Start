@@ -10,13 +10,15 @@ if {![file isfile $image]} {
     exit 2
 }
 proc require_prompt {pattern} {
-    global spawn_id
+    global spawn_id qemu_pid
     expect -re $pattern {
         return $expect_out(0,string)
     } timeout {
         error "Timed out waiting for $pattern"
     } eof {
-        error "VM exited while waiting for $pattern"
+        set child_status [wait]
+        set qemu_pid ""
+        error "VM exited while waiting for $pattern: $child_status"
     }
 }
 set work [exec mktemp -d]
@@ -38,7 +40,7 @@ set result_code [catch {
     send -- "\r"
     require_prompt {Trusted management IPv4 network .*: }
     send -- "\r"
-    require_prompt {SSH public key: }
+    require_prompt {SSH public key \(Enter skips remote SSH access\): }
     send -- "\r"
     require_prompt {New password:}
     log_user 0
@@ -47,7 +49,7 @@ set result_code [catch {
     send -- "$password\r"
     require_prompt {updated successfully}
     log_user 1
-    set prompt [require_prompt {(?i)sha256 Fingerprint=([A-F0-9:]+)}]
+    set prompt [require_prompt {(?i)sha256 Fingerprint=([A-F0-9]{2}(?::[A-F0-9]{2}){31})}]
     regexp {=([A-Fa-f0-9:]+)} $prompt unused fingerprint
     set fingerprint [string toupper $fingerprint]
     require_prompt {login:}

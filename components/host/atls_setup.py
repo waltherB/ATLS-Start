@@ -70,8 +70,6 @@ DASHBOARDS_IMAGE = atls_platform.IMAGE_IDS[atls_platform.architecture()]["dashbo
 ARCHIVE_IMAGE = atls_platform.IMAGE_IDS[atls_platform.architecture()]["rustfs"]
 ARCHIVE_BUCKET = "atls-operational"
 ARCHIVE_ENDPOINT = "https://127.0.0.1:9000"
-ARCHIVE_INSTALLATION_QUALIFIED = False
-ARCHIVE_INSTALLATION_TEST_MODE = Path("/usr/share/atls/archive-test-mode").is_file()
 ARCHIVE_SECRETS = {
     "atls-archive-root-access": "access-key", "atls-archive-root-secret": "secret-key",
     "atls-archive-cert": "certificate.pem", "atls-archive-key": "private-key.pem",
@@ -986,31 +984,24 @@ def archive_credentials() -> tuple[str, str, str]:
 
 
 def archive_status() -> dict[str, object]:
-    test_mode = ARCHIVE_INSTALLATION_TEST_MODE and not ARCHIVE_INSTALLATION_QUALIFIED
     record = archive_service_record()
     if record is None:
         if ARCHIVE_PRIVATE.exists() or ARCHIVE_PRIVATE.is_symlink() or ARCHIVE_VECTOR_OVERRIDE.exists():
             return {"enabled": False, "phase": "orphaned", "recovery_required": True}
         if not appliance():
-            return {"enabled": False, "phase": "unconfigured", "installation_available": False,
-                    "test_mode": test_mode}
-        if not ARCHIVE_INSTALLATION_QUALIFIED and not ARCHIVE_INSTALLATION_TEST_MODE:
-            return {"enabled": False, "phase": "unconfigured", "installation_available": False,
-                    "qualification_required": True, "test_mode": False}
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False}
         storage = archive_storage_status()
         if not storage.get("ready"):
-            return {"enabled": False, "phase": "unconfigured", "installation_available": False,
-                    "test_mode": test_mode}
+            return {"enabled": False, "phase": "unconfigured", "installation_available": False}
         runtime = runtime_status()
         config = runtime.get("configuration")
         available = (runtime.get("enabled") is True and runtime.get("phase") == "ready" and
                      isinstance(config, dict) and bool(listener_protocols(configuration(config))) and
                      mapping(runtime.get("services"), "Runtime services").get("vector") == "active")
-        return {"enabled": False, "phase": "unconfigured", "installation_available": available,
-                "test_mode": test_mode}
+        return {"enabled": False, "phase": "unconfigured", "installation_available": available}
     if record.get("phase") != "ready":
         return {"enabled": False, "phase": record.get("phase"), "step": record.get("step"),
-                "error": record.get("error"), "recovery_required": True, "test_mode": test_mode}
+                "error": record.get("error"), "recovery_required": True}
     config = runtime_configuration(runtime_record())
     retention = record.get("retention_days")
     identity = record.get("appliance_id")
@@ -1033,7 +1024,7 @@ def archive_status() -> dict[str, object]:
             raise SetupError("Archive bucket lifecycle has drifted")
     return {"enabled": True, "phase": "ready", "service": service,
             "retention_days": retention, "appliance_id": identity,
-            "usage_percent": usage_percent(config)["archive"], "test_mode": test_mode}
+            "usage_percent": usage_percent(config)["archive"]}
 
 
 def install_archive(value: object) -> dict[str, object]:
@@ -1045,8 +1036,6 @@ def install_archive(value: object) -> dict[str, object]:
     retention = request["retention_days"]
     if type(retention) is not int or not 1 <= retention <= 30:
         raise SetupError("Archive retention must be between 1 and 30 days")
-    if not ARCHIVE_INSTALLATION_QUALIFIED and not ARCHIVE_INSTALLATION_TEST_MODE:
-        raise SetupError("Local archive installation is unavailable until appliance qualification is complete")
     lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2223,6 +2212,7 @@ def guard_runtime(*, boot: bool = False) -> dict[str, object]:
         record = runtime_record()
         if record.get("phase") not in ("ready", "preservation"):
             raise SetupError("Runtime activation is incomplete; recovery inspection is required")
+        config: Configuration | None = None
         try:
             config = runtime_configuration(record)
             percent = max(usage_percent(config).values())
@@ -2248,9 +2238,22 @@ def guard_runtime(*, boot: bool = False) -> dict[str, object]:
             save_runtime(record)
             return runtime_status()
         except (SetupError, ValueError, OSError) as error:
-            command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
-            record.update(phase="failed", error=str(error))
+            cleanup_errors: list[str] = []
+            try:
+                command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+            except (SetupError, OSError) as stop_error:
+                cleanup_errors.append(str(stop_error))
+            try:
+                ingress(config if config is not None else configuration(record.get("configuration")), False)
+            except (SetupError, ValueError, OSError) as firewall_error:
+                cleanup_errors.append(str(firewall_error))
+            failure = str(error)
+            if cleanup_errors:
+                failure += f"; fail-closed cleanup failed: {'; '.join(cleanup_errors)}"
+            record.update(phase="failed", error=failure)
             save_runtime(record)
+            if cleanup_errors:
+                raise SetupError(failure) from error
             raise
     finally:
         os.close(lock)
@@ -2389,7 +2392,9 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def main() -> int:
     try:
-        if sys.argv[1:] == ["inventory"]:
+        if sys.argv[1:] in (["prepare-forensic"], ["forensic-status"]):
+            raise SetupError("Forensic protection is deferred to version 2")
+        elif sys.argv[1:] == ["inventory"]:
             response = {
                 **inventory(),
                 "profiles": {
@@ -2402,13 +2407,12 @@ def main() -> int:
             }
         elif sys.argv[1:] in (["preview"], ["prepare-storage"], ["prepare-search"], ["activate-runtime"],
                               ["install-dashboards"], ["replace-certificate"], ["renew-certificate"],
-                              ["register-cockpit-certificate"], ["prepare-forensic"],
+                              ["register-cockpit-certificate"],
                               ["prepare-archive-storage"], ["install-archive"],
                               ["archive-batches"], ["replay-archive"]):
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required for setup operations")
-            limit = 4_200_000 if sys.argv[1] == "replace-certificate" else (
-                100_000 if sys.argv[1] == "prepare-forensic" else 16384)
+            limit = 4_200_000 if sys.argv[1] == "replace-certificate" else 16384
             request = sys.stdin.buffer.read(limit + 1)
             if len(request) > limit:
                 raise SetupError("Configuration exceeds the allowed size")
@@ -2427,8 +2431,6 @@ def main() -> int:
                 response = renew_certificate(value)
             elif sys.argv[1] == "register-cockpit-certificate":
                 response = register_cockpit_certificate(value)
-            elif sys.argv[1] == "prepare-forensic":
-                response = prepare_forensic(value)
             elif sys.argv[1] == "prepare-archive-storage":
                 response = prepare_archive_storage(value)
             elif sys.argv[1] == "install-archive":
@@ -2443,10 +2445,6 @@ def main() -> int:
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required to verify the local archive")
             response = archive_status()
-        elif sys.argv[1:] == ["forensic-status"]:
-            if os.geteuid() != 0:
-                raise SetupError("Administrative access is required to verify forensic configuration")
-            response = forensic_status()
         elif sys.argv[1:] == ["archive-storage-plan"]:
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required to inspect archive storage")
@@ -2488,7 +2486,7 @@ def main() -> int:
             if sys.argv[1] == "check-storage" and not response["ready"]:
                 raise SetupError("Dedicated storage is not ready; inspect the storage journal")
         else:
-            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|prepare-forensic|forensic-status|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage|archive-status|install-archive|archive-batches|replay-archive")
+            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage|archive-status|install-archive|archive-batches|replay-archive")
         print(json.dumps(response))
         return 0
     except (SetupError, atls_archive.ArchiveError, atls_forensics.ForensicVerificationError, ValueError, OSError) as error:

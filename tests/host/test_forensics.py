@@ -42,6 +42,20 @@ def client():
 
 
 class ForensicVerificationTests(unittest.TestCase):
+    def test_v1_cli_rejects_forensics_before_reading_credentials_or_saving_state(self):
+        for action in ("prepare-forensic", "forensic-status"):
+            with self.subTest(action=action), contextlib.ExitStack() as stack:
+                error = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                stack.enter_context(mock.patch.object(setup.sys, "argv", ["atls-setup", action]))
+                stdin = stack.enter_context(mock.patch.object(setup.sys, "stdin"))
+                prepare = stack.enter_context(mock.patch.object(setup, "prepare_forensic"))
+                status = stack.enter_context(mock.patch.object(setup, "forensic_status"))
+                self.assertEqual(setup.main(), 2)
+                self.assertIn("deferred to version 2", error.getvalue())
+                stdin.buffer.read.assert_not_called()
+                prepare.assert_not_called()
+                status.assert_not_called()
+
     def test_only_returns_after_version_retention_and_stored_bytes_are_verified(self):
         s3 = client()
         result = forensics.upload_verified(s3, "evidence", "batch-1", PAYLOAD, now=NOW)
