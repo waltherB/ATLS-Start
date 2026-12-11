@@ -29,3 +29,5 @@ components/*
 !.cache/images/rustfs-amd64.oci
 !.cache/s3-wheels/
 !.cache/s3-wheels/*.whl
+**/._*
+**/.DS_Store

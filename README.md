@@ -122,6 +122,9 @@ installation into the image; credentials are not needed for this download.
 Package versions are resolved from configured RHEL repositories
 at build time; pinning the base image alone does not make the build reproducible.
 Update and requalify the pinned digests and package sources for each release.
+The build context excludes macOS AppleDouble (`._*`) and `.DS_Store` files.
+When transferring source from macOS with `tar`, also set `COPYFILE_DISABLE=1`;
+AppleDouble files beside Quadlets can prevent service generation entirely.
 
 Experimental disk conversion requires a native Linux host with rootful Podman
 and privileged containers. Authenticate rootful Podman separately, build the
@@ -810,10 +813,13 @@ These artifacts are staged only until controlled application bootstrap is availa
 
 ```sh
 bash tests/build-foundation.sh
+bash tests/build-context.sh
 ```
 
-The tests exercise the build wrapper with a fake Podman; they do not build or
-boot RHEL images. The ARM64 QCOW2 login qualification above does not replace the
+The build-wrapper tests use a fake Podman. The build-context test requires
+native Linux Podman and exports a minimal scratch filesystem to check that
+required files are included but macOS metadata is excluded. Neither test builds
+or boots RHEL images. The ARM64 QCOW2 login qualification above does not replace the
 remaining format/architecture, offline-installation, and appliance release gates.
 
 On an ARM64 Linux host with rootless Podman and `jq`, run the isolated Vector

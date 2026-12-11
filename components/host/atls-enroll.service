@@ -7,6 +7,7 @@ ConditionPathExists=!/etc/atls/console-enrolled
 
 [Service]
 Type=oneshot
+ExecCondition=/usr/bin/test ! -e /etc/atls/console-enrolled
 ExecStart=/usr/libexec/atls-enroll
 StandardInput=tty-force
 StandardOutput=tty
