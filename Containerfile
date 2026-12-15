@@ -5,8 +5,9 @@ ARG ATLS_ARCH=arm64
 LABEL org.opencontainers.image.title="ATLS Start bootc foundation"
 LABEL org.opencontainers.image.description="Development-only OS foundation; not a logging appliance"
 
-RUN dnf -y --exclude=cockpit-ws install podman cockpit-bridge cockpit-storaged cockpit-system firewalld openssh-server sudo \
-        openssl shadow-utils jq iproute policycoreutils python3 python3-pip util-linux lvm2 xfsprogs && \
+RUN dnf -y --exclude=cockpit-ws install podman cockpit-bridge cockpit-storaged cockpit-system firewalld NetworkManager openssh-server sudo \
+        openssl shadow-utils jq iproute policycoreutils python3 python3-pip util-linux lvm2 xfsprogs \
+        qemu-guest-agent open-vm-tools && \
     dnf clean all
 
 COPY requirements-s3.txt /usr/share/atls/requirements-s3.txt
@@ -25,6 +26,7 @@ COPY .cache/images/vector-${ATLS_ARCH}.oci /usr/share/atls/images/vector-${ATLS_
 COPY .cache/images/dashboards-${ATLS_ARCH}.oci /usr/share/atls/images/dashboards-${ATLS_ARCH}.oci
 COPY .cache/images/rustfs-${ATLS_ARCH}.oci /usr/share/atls/images/rustfs-${ATLS_ARCH}.oci
 RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll && \
+    install -m 0755 /usr/share/atls/host/atls_network.py /usr/sbin/atls-network && \
     install -m 0755 /usr/share/atls/host/atls_setup.py /usr/libexec/atls-setup && \
     install -m 0644 /usr/share/atls/host/atls_setup.py /usr/libexec/atls_setup.py && \
     install -m 0755 /usr/share/atls/host/atls_health.py /usr/libexec/atls-health && \
@@ -48,7 +50,8 @@ RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll &&
     install -m 0644 /usr/share/atls/host/sshd-enrollment.conf \
         /usr/lib/systemd/system/sshd.service.d/10-atls-enrollment.conf && \
     systemctl enable atls-enroll.service atls-runtime.service atls-guardrails.timer atls-health.timer \
-        atls-dashboards-start.service atls-certificates-renew.timer
+        atls-dashboards-start.service atls-certificates-renew.timer \
+        qemu-guest-agent.service vmtoolsd.service
 
 RUN mkdir /run/atls-quadlet-check && \
     QUADLET_UNIT_DIRS=/usr/share/containers/systemd \

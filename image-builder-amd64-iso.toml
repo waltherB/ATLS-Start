@@ -12,6 +12,7 @@ disable = ["org.fedoraproject.Anaconda.Modules.Users"]
 contents = '''
 text
 rootpw --lock
+network --bootproto=dhcp --device=link --onboot=on --activate
 %pre --interpreter=/bin/bash --erroronfail --log=/tmp/atls-disk-guard.log
 set -eu
 abort() {

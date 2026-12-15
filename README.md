@@ -8,6 +8,7 @@ release work.
 
 Version 1 targets a **single host on ARM64 or AMD64**, with local accounts,
 logging, search, Dashboards, and **local archive included in standard images**.
+VMware ISO installation is also a release target and remains unqualified.
 Forensic protection and Keycloak integration are deferred to version 2.
 Local archive is not an independent backup, WORM storage, or high availability.
 Including a feature does not qualify it for customer data.
@@ -20,9 +21,10 @@ Fresh QCOW2 candidates are available on the designated AMD64 test host:
 - `/var/lib/libvirt/images/atls-start-amd64-v1-tls-20261211-r2.qcow2`
 
 Both are owned by `qemu:qemu`, mode `0600`, and passed QCOW2 integrity checks.
-Their actual GPT root partitions are exactly 80 GiB. The ARM64 image is also
+Their actual GPT root partitions are exactly 80 GiB. Both images are also
 available locally at
-`output/atls-single-host-v1-tls-20261211-r2/arm64/qcow2/disk.qcow2`.
+`output/atls-single-host-v1-tls-20261211-r2/arm64/qcow2/disk.qcow2` and
+`output/atls-single-host-v1-tls-20261211-r2/amd64/qcow2/disk.qcow2`.
 The checksum manifest is saved on the test host as
 `/home/waba/atls-v1-tls-20261211-r2/SHA256SUMS`. SHA-256:
 
@@ -96,6 +98,11 @@ an offline-bundled non-root Cockpit web container, and an ATLS setup/status
 page. Host packages `cockpit-bridge` and `cockpit-system` provide the bridge and
 browser shell; native `cockpit-ws` is excluded because the web service runs in
 the container. Cockpit authenticates to the host bridge through loopback SSH.
+New bootc builds include and enable `qemu-guest-agent` for QEMU/KVM and
+`open-vm-tools` for VMware. QEMU/KVM must expose the guest-agent virtio serial
+channel; VMware uses its own tools protocol, not the QEMU agent. These agents
+allow privileged hypervisor-initiated guest operations, so trust and restrict
+hypervisor administration. Previously built images are unchanged.
 The ATLS Start page groups setup into storage, search, logging, Dashboards and
 certificates, archive, and advanced sections.
 Vector/OpenSearch remain inactive until separate Cockpit setup and activation.
@@ -259,6 +266,11 @@ not have this guard and can erase all accessible disks. A successful build alone
 does not prove that an image boots, installs offline, or is supported on a
 particular hypervisor.
 
+New AMD64 ISO builds configure DHCP and boot-time autoconnect on the first
+network interface with a link. Connect only the intended management interface
+to a trusted DHCP network during installation; the installer does not offer a
+network-interface selection. Older ISOs may not activate networking on boot.
+
 On a host with QEMU, `qemu-img`, `expect`, and `bsdtar`, the experimental
 AMD64 ISO's guard can be checked with automatically created disposable VM
 disks. The confirmation test intentionally partitions one of those disks:
@@ -269,6 +281,18 @@ expect tests/installer-guard.exp /path/to/install.iso RHEL-10-3-BaseOS-x86_64
 
 Use the ISO's actual volume label if different. This boots its kernel directly;
 it does not test firmware boot, complete installation, or VMware.
+
+On Linux with Python 3.11 or later, QEMU, and `xorriso`, an extended disposable
+disk test additionally checks read-only and removable disk rejection and a disk
+added while awaiting confirmation:
+
+```bash
+python3 tests/installer_guard.py /path/to/install.iso RHEL-10-3-BaseOS-x86_64
+```
+
+The test intentionally partitions its own disposable 80 GiB sparse disk; it
+does not use an existing host disk. It also boots the kernel directly and does
+not qualify firmware boot or VMware.
 
 ## Testing development previews
 
@@ -353,11 +377,37 @@ before `getty.target`. Earlier images are unchanged. Disk-image builds use
    administrator password works at the console and for sudo.
 
 Use bridged networking or hypervisor forwarding that preserves an allowed
-management source address. The selected DHCP address must remain stable:
-static addressing, address-change recovery, and a Cockpit network-configuration
-wizard are not implemented. Generated Cockpit certificates renew automatically;
+management source address. The selected DHCP address must remain stable unless
+changed using the console command below. A Cockpit network-configuration wizard
+is not implemented. Generated Cockpit certificates renew automatically;
 customer certificates require manual replacement before expiry. SSH waits for
 network-online on subsequent boots. Management over IPv6 is not enabled.
+
+### Changing the management IPv4 address
+
+Images built with `atls-network` can change the enrolled address to a manual
+IPv4 configuration from the VM console:
+
+```bash
+sudo atls-network --address 192.0.2.20/24 --gateway 192.0.2.1 \
+  --dns 192.0.2.53 --trusted-cidr 192.0.2.0/24
+```
+
+Replace the example addresses. Repeat `--dns` for additional servers. Omit
+`--trusted-cidr` to retain the enrolled management-client network; ensure it
+includes the clients that need SSH and Cockpit. Confirm the change at the prompt.
+The command updates NetworkManager, SSH, Cockpit, the restricted firewall rules
+and the generated Cockpit certificate; verify the new fingerprint printed on the
+console before trusting it. Connectivity is interrupted during the change.
+
+The command currently supports an enrolled appliance with an Ethernet connection
+and a generated Cockpit certificate, before logging, Dashboards or TLS syslog are
+configured. It refuses custom IPv4 routes, customer certificates and inconsistent
+manually edited management configuration. It does not configure IPv6. If a change
+fails, it attempts to restore the prior configuration. If interrupted or rollback
+fails, use `sudo atls-network --rollback` from the VM console; do not remove its
+recovery journal. **VM runtime qualification is pending.** Existing images do not
+include this command; rebuilding is required.
 
 Console enrollment enables **only host/Cockpit access**, not Vector, OpenSearch,
 Dashboards, or plugins. Ingest remains disabled, and OpenSearch admin/analyst

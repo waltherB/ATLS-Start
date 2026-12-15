@@ -7,7 +7,8 @@ Do not use the development preview for customer data.
 
 ## Version 1 scope
 
-- One host, ARM64 or AMD64, delivered as a QCOW2 for the current test targets.
+- One host, ARM64 or AMD64, delivered as QCOW2 for the current test targets.
+  VMware ISO installation is also a version 1 release target.
 - Local accounts, logging, search, Dashboards, and local archive in standard builds.
 - Explicit confirmation remains mandatory for disk erasure and service installation.
 - Forensic protection and Keycloak integration are version 2 work, not v1 gates.
@@ -27,7 +28,9 @@ Do not use the development preview for customer data.
 - Central backup software is planned; backup scope, recovery objectives,
   restore procedure, and alert destination are undecided.
 
-These are proposed requirements, not tested or approved deployment targets.
+VMware ISO installation is required for release; its proposed AMD64 pilot
+configuration and the other pilot details still need confirmation. None of
+these targets has been qualified for deployment.
 The data disk is separate from the OS disk; size it from the storage preview
 and measured workload. Mutual TLS syslog is now an explicit post-activation
 configuration step; older images require an update. A
@@ -37,6 +40,64 @@ ARM64 KVM. An ARM64 KVM test target remains to be identified.
 
 ### Preliminary evidence
 
+- 2026-12-15: AMD64 and ARM64 bootc test builds included and enabled
+  `qemu-guest-agent` and `open-vm-tools`. An isolated AMD64 QEMU boot answered
+  `guest-ping` over the virtio-serial agent channel; the native ARM64 agent
+  answered `guest-ping` in an isolated container. An ARM64 VM boot and runtime
+  testing of VMware tools are still required.
+- [ ] Qualify the new console `atls-network` command on disposable AMD64 and
+  ARM64 VMs, including successful static configuration, restart persistence,
+  failure recovery, and access restricted to the trusted management network.
+- 2026-12-14: the DHCP-fixed ISO was retested on vCenter 8.0.3 using UEFI,
+  PVSCSI, and vmxnet3. It refused zero or two attached disks, and cancelling
+  the one-disk prompt preserved the checked first 1 MiB of the OS VMDK. The
+  checked first 1 MiB of both marked VMDKs was unchanged after two-disk refusal.
+  An explicitly confirmed install completed with only the OS VMDK attached;
+  after installation the detached extra VMDK's checked first 1 MiB still
+  matched. The installed VM booted with that extra disk reattached, obtained
+  DHCP, and reached the enrollment address prompt. These are boundary checks,
+  not full-disk integrity checks; enrollment and the appliance workflow remain
+  to be tested.
+- 2026-12-14: rebuilt the AMD64 ISO with DHCP and boot-time autoconnect on
+  the first linked interface
+  (`sha256:f8ac9d4052fcb59c5c0ec7bdd789cb087826d7aa89032148c3a27cecb5a30e20`).
+  A fresh UEFI/PVSCSI VMware installation with one vmxnet3 adapter obtained a
+  DHCP lease without manual network changes on both first boot and a subsequent
+  reboot, and reached the enrollment address prompt. This does not qualify
+  enrollment, the appliance workflow, multiple interfaces, or other VMware
+  configurations. The disposable VM and its VMDK were removed.
+- 2026-12-14: on vCenter 8.0.3, the earlier AMD64 test ISO
+  (`sha256:8534f680af654de5782b7e8c01ad7bb647c550612ff67d074f082b68dab255da`)
+  booted with UEFI
+  and VMware paravirtual SCSI. It refused zero or two attached disks and
+  cancelled on a non-`ERASE` response. SHA-256 checks of the first 1 MiB of
+  the disposable VMDKs confirmed those checked regions were preserved on
+  two-disk refusal and on cancellation; this is not a full-disk integrity
+  check. With only the disposable 96 GiB OS VMDK attached, explicit
+  confirmation completed installation and the VM booted from that disk.
+  The detached extra disk's first 1 MiB remained unchanged after installation.
+  Device names changed between boots, so identify disks by their backing and
+  size, not Linux device name.
+- The unmodified VMware installation could not proceed through enrollment:
+  its connected vmxnet3 adapter had an installer-created NetworkManager profile with
+  `autoconnect=false` and no IPv4 address. Changing that setting only on the
+  disposable installed VM resulted in a DHCP lease and an enrollment prompt.
+  The rebuilt ISO was subsequently tested as described above; enrollment,
+  Cockpit, the appliance workflow, and other VMware hardware configurations
+  remain unqualified. The disposable VM and its two VMDKs were removed.
+- 2026-12-14: a new AMD64 test ISO built from the TLS r2 application image
+  (`sha256:8534f680af654de5782b7e8c01ad7bb647c550612ff67d074f082b68dab255da`)
+  contained the configured disk guard, with no partitioning directives in the
+  base Kickstart. Direct-kernel QEMU tests rejected zero, multiple, read-only,
+  and removable disks; cancellation and a disk added at the confirmation prompt
+  left both disposable disks unchanged. Explicit confirmation started
+  partitioning the sole disposable target. A separate QEMU UEFI boot of the
+  actual ISO displayed the erase prompt; cancellation left its disposable disk
+  unchanged. These tests did not use a host disk. They do not qualify an entire
+  installation, all VMware controller types, or disk changes after
+  the guard's final check. The installer emitted the previously observed
+  `grub2-probe` build warning, and cancellation still displays an Anaconda
+  traceback. Do not attach, detach, or replace disks while installing.
 - 2026-12-11: single-host v1 QCOW2 candidates include archive in standard builds,
   with forensic/Keycloak interfaces deferred. Native ARM64 and AMD64 each passed
   91 host unit tests, real build-context checks, and foundation Quadlet generation;
@@ -150,6 +211,9 @@ ARM64 KVM. An ARM64 KVM test target remains to be identified.
   registry or internet access. Complete console enrollment, storage preparation,
   search setup, ingestion, archive installation, and Dashboards through the
   intended operator workflow.
+- [ ] Boot the release ISO and complete installation, enrollment, reboot, and
+  the appliance setup workflow on the supported VMware target. Resolve the
+  installer build warning and verify that the intended OS disk alone is changed.
 - [ ] Enforce and test the installer rule requiring only the OS disk to be
   attached. Test zero, one, multiple, removable and unsupported disks, and
   confirm the separate data disk can be attached safely after installation.
