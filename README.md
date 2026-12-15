@@ -360,7 +360,9 @@ before `getty.target`. Earlier images are unchanged. Disk-image builds use
    save the configuration, then open **Terminal 1** from the VM's Displays menu.
 2. Select its assigned management IPv4 address and the trusted IPv4 management
    CIDR. Choose an address already listed; this prompt does not assign a static
-   IP. Only that network is allowed to reach management TCP ports 22 and 9090.
+   IP. The default CIDR `0.0.0.0/0` allows all IPv4 networks to reach management
+   TCP ports 22 and 9090, including the internet if routed. Enter a narrower CIDR
+   to restrict access; use upstream network controls as appropriate.
 3. Paste your **public** SSH key if you want remote SSH; skipping it means no
    remote SSH access. Never paste a private key.
 4. Choose the password for **`atlsadmin`** at the console. There is no default
@@ -377,8 +379,9 @@ before `getty.target`. Earlier images are unchanged. Disk-image builds use
    administrator password works at the console and for sudo.
 
 Use bridged networking or hypervisor forwarding that preserves an allowed
-management source address. The selected DHCP address must remain stable unless
-changed using the console command below. A Cockpit network-configuration wizard
+management source address. This default applies only to newly enrolled images;
+existing appliances keep their configured rules. The selected DHCP address must
+remain stable unless changed using the console command below. A Cockpit network-configuration wizard
 is not implemented. Generated Cockpit certificates renew automatically;
 customer certificates require manual replacement before expiry. SSH waits for
 network-online on subsequent boots. Management over IPv6 is not enabled.
@@ -402,12 +405,15 @@ console before trusting it. Connectivity is interrupted during the change.
 
 The command currently supports an enrolled appliance with an Ethernet connection
 and a generated Cockpit certificate, before logging, Dashboards or TLS syslog are
-configured. It refuses custom IPv4 routes, customer certificates and inconsistent
-manually edited management configuration. It does not configure IPv6. If a change
+configured. It refuses custom IPv4 routes, multiple global IPv4 addresses,
+customer certificates and inconsistent manually edited management configuration.
+It does not configure IPv6. If a change
 fails, it attempts to restore the prior configuration. If interrupted or rollback
 fails, use `sudo atls-network --rollback` from the VM console; do not remove its
-recovery journal. **VM runtime qualification is pending.** Existing images do not
-include this command; rebuilding is required.
+recovery journal. Existing images do not include this command; rebuilding is
+required. Isolated ARM64 and AMD64 VM tests passed address change, allowed and
+denied Cockpit access, reboot persistence and an injected-failure rollback.
+This is development validation, not customer release qualification.
 
 Console enrollment enables **only host/Cockpit access**, not Vector, OpenSearch,
 Dashboards, or plugins. Ingest remains disabled, and OpenSearch admin/analyst

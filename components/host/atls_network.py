@@ -31,7 +31,7 @@ PROPERTIES = ("ipv4.method", "ipv4.addresses", "ipv4.gateway", "ipv4.dns",
 
 def valid_unicast(value: str) -> ipaddress.IPv4Address:
     address = ipaddress.IPv4Address(value)
-    if (address.is_unspecified or address.is_loopback or address.is_multicast or
+    if (address in ipaddress.IPv4Network("0.0.0.0/8") or address.is_loopback or address.is_multicast or
             address.is_link_local or address.is_reserved):
         raise setup.SetupError(f"Not a usable unicast IPv4 address: {value}")
     return address
@@ -63,15 +63,21 @@ def management_files(old: str, new: str, trusted: str | None) -> tuple[dict[Path
         raise setup.SetupError("Firewall and certificate management addresses do not match")
     root = ET.fromstring(xml)
     rules = root.findall("rule")
-    if len(rules) != 2:
-        raise setup.SetupError("Management firewall has unexpected rules")
+    other = [(child.tag, child.attrib) for child in root if child.tag != "rule"]
+    if (root.attrib or len(rules) != 2 or sorted(other, key=lambda item: item[0]) != [
+        ("service", {"name": "dhcpv6-client"}), ("short", {}),
+    ]):
+        raise setup.SetupError("Management firewall has unexpected rules or services")
     ports = set()
     for rule in rules:
-        source, destination, port = rule.find("source"), rule.find("destination"), rule.find("port")
+        source, destination, port, accept = (
+            rule.find("source"), rule.find("destination"), rule.find("port"), rule.find("accept")
+        )
         if (rule.attrib != {"family": "ipv4"} or
                 sorted(child.tag for child in rule) != ["accept", "destination", "port", "source"] or
                 source is None or source.attrib != {"address": network} or
                 destination is None or destination.attrib != {"address": old} or
+                accept is None or accept.attrib or
                 port is None or port.attrib.get("protocol") != "tcp" or
                 set(port.attrib) != {"port", "protocol"}):
             raise setup.SetupError("Management firewall rules do not match enrollment")
@@ -109,12 +115,17 @@ def network_profile(old: str) -> tuple[str, str]:
     interfaces = setup.run_json([IP, "-json", "-4", "address", "show", "up"])
     if not isinstance(interfaces, list):
         raise setup.SetupError("Could not inspect network interfaces")
-    names = [entry.get("ifname") for entry in interfaces if isinstance(entry, dict) and
-             any(isinstance(item, dict) and item.get("local") == old
-                 for item in entry.get("addr_info", []))]
-    if len(names) != 1 or not isinstance(names[0], str):
+    matches = [entry for entry in interfaces if isinstance(entry, dict) and
+               isinstance(entry.get("addr_info"), list) and
+               any(isinstance(item, dict) and item.get("local") == old for item in entry["addr_info"])]
+    if len(matches) != 1:
         raise setup.SetupError("The enrolled IP must be assigned to exactly one active interface")
-    device = names[0]
+    device = matches[0].get("ifname")
+    if not isinstance(device, str):
+        raise setup.SetupError("The management interface has no name")
+    if any(isinstance(item, dict) and item.get("scope") == "global" and item.get("local") != old
+           for item in matches[0]["addr_info"]):
+        raise setup.SetupError("Interfaces with additional global IPv4 addresses require manual migration")
     uuid = setup.command([NMCLI, "-g", "GENERAL.CON-UUID", "device", "show", device]).strip()
     if not re.fullmatch(r"[0-9a-fA-F-]{36}", uuid):
         raise setup.SetupError("The interface has no active NetworkManager connection")
@@ -215,6 +226,24 @@ def verify_listeners(address: str) -> None:
         time.sleep(1)
 
 
+def local_console() -> bool:
+    if not os.isatty(0):
+        return False
+    pid = os.getpid()
+    visited = set()
+    while pid > 1 and pid not in visited:
+        visited.add(pid)
+        try:
+            terminal = os.readlink(f"/proc/{pid}/fd/0")
+            if re.fullmatch(r"/dev/(?:console|tty[0-9]+|ttyS[0-9]+|ttyAMA[0-9]+|hvc[0-9]+)", terminal):
+                return True
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            pid = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            return False
+    return False
+
+
 def change(address: str, gateway: str, dns: list[str], trusted: str | None) -> str:
     interface, gateway, dns, trusted = validated_settings(address, gateway, dns, trusted)
     new = str(ipaddress.IPv4Interface(interface).ip)
@@ -233,10 +262,18 @@ def change(address: str, gateway: str, dns: list[str], trusted: str | None) -> s
     files, _ = management_files(old, new, trusted)
     device, uuid = network_profile(old)
     for service in ("sshd.service", "atls-cockpit.service"):
-        setup.command(["/usr/bin/systemctl", "is-active", "--quiet", service])
+        try:
+            setup.command(["/usr/bin/systemctl", "is-active", "--quiet", service])
+        except setup.SetupError as error:
+            raise setup.SetupError(f"{service} must be active before changing the management IP: {error}") from error
     certificate, key, details = setup.create_self_signed_certificate("ATLS-Start", new)
     paths = [*files, setup.COCKPIT_CERT, setup.COCKPIT_KEY, setup.CERTIFICATES_STATE]
     journal = snapshot(paths, uuid)
+    old_network = setup.mapping(journal["network"], "NetworkManager profile")
+    old_addresses = old_network.get("ipv4.addresses")
+    if (old_network.get("ipv4.method") not in ("auto", "manual") or
+            not isinstance(old_addresses, str) or "," in old_addresses):
+        raise setup.SetupError("The existing IPv4 profile requires manual migration")
     JOURNAL.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     setup.atomic_write(JOURNAL, json.dumps(journal), 0o600)
     try:
@@ -292,7 +329,7 @@ def main() -> int:
     parser.add_argument("--rollback", action="store_true", help="recover an interrupted change")
     args = parser.parse_args()
     try:
-        if os.geteuid() != 0 or not os.isatty(0) or not re.fullmatch(r"/dev/(?:console|tty[0-9]+|ttyS[0-9]+|hvc[0-9]+)", os.ttyname(0)):
+        if os.geteuid() != 0 or not local_console():
             raise setup.SetupError("Run as root from the VM's local console, not SSH")
         if not setup.appliance():
             raise setup.SetupError("An enrolled bootc appliance is required")
@@ -308,8 +345,15 @@ def main() -> int:
                 restore(setup.mapping(json.loads(JOURNAL.read_text()), "Network recovery journal"))
                 print("Previous network and management configuration restored.")
             else:
+                _, _, _, requested_network = validated_settings(
+                    args.address, args.gateway, args.dns, args.trusted_cidr
+                )
+                current_network = atls_dashboards.management_endpoint(setup.MANAGEMENT_ZONE.read_text())[1]
+                effective_network = requested_network or current_network
                 print(f"Static address: {args.address}; gateway: {args.gateway}; DNS: {', '.join(args.dns)}")
-                print(f"Trusted management network: {args.trusted_cidr or 'unchanged'}")
+                print(f"Trusted management network: {effective_network}")
+                if effective_network == "0.0.0.0/0":
+                    print("Warning: SSH and Cockpit will be accessible from all IPv4 networks if routed.")
                 print("This will interrupt network access and replace the generated Cockpit certificate.")
                 if input("Type CHANGE IP to continue: ") != "CHANGE IP":
                     raise setup.SetupError("IP change cancelled")
@@ -318,8 +362,8 @@ def main() -> int:
         finally:
             os.close(lock)
         return 0
-    except (setup.SetupError, OSError, ValueError, ET.ParseError) as error:
-        print(f"Network change failed: {error}", file=sys.stderr)
+    except (setup.SetupError, OSError, ValueError, ET.ParseError, EOFError, KeyboardInterrupt) as error:
+        print(f"Network change failed: {error or 'cancelled or interrupted'}", file=sys.stderr)
         return 1
 
 

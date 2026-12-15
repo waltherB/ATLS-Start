@@ -58,7 +58,7 @@ while true; do
     [[ -n $assigned ]] && break
     echo "Choose one of the assigned addresses above." >&2
 done
-default_cidr=$(normalize_cidr "$assigned")
+default_cidr=0.0.0.0/0
 printf '\n\n'
 while true; do
     ask cidr "Trusted management IPv4 network [$default_cidr]: "
@@ -66,7 +66,10 @@ while true; do
     echo "Enter an IPv4 CIDR such as 192.168.64.0/24." >&2
 done
 printf '\n\n'
-printf '\nOnly this network may reach SSH and Cockpit on %s.\n' "$management_ip"
+printf '\nManagement network %s may reach SSH and Cockpit on %s.\n' "$management_cidr" "$management_ip"
+if [[ $management_cidr == 0.0.0.0/0 ]]; then
+    printf 'Warning: SSH and Cockpit are reachable from all IPv4 networks, including the internet if routed.\n'
+fi
 printf 'Paste your SSH public key on one line (Enter skips remote SSH access).\n'
 while true; do
     ask public_key 'SSH public key (Enter skips remote SSH access): '

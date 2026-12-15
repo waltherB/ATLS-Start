@@ -55,7 +55,8 @@ optional remote AI requires connectivity to the configured API endpoint.
 - Version 2: Keycloak/AD authentication and forensic S3 protection.
 - A remote OpenAI-compatible log-analysis assistant remains future work.
 - Local-first operation, with optional offsite forensic delivery.
-- First boot: expose Cockpit only on the configured management network;
+- First boot: expose Cockpit only on the configured management network
+  (all IPv4 networks by default; configurable at enrollment);
   leave Dashboards and all ingest listeners disabled until setup. The administrator enrolls
   locally at the console, then creates unique search admin and analyst accounts
   in Cockpit. The login preview implements only console enrollment and
@@ -198,7 +199,7 @@ Management and ingest interfaces/firewall zones are separate. OpenSearch, S3
 administration, PostgreSQL, and Keycloak management are not publicly exposed.
 Dashboards must support an explicitly enabled, internet-reachable HTTPS endpoint
 for customer administrators and analysts, including users connecting from any
-internet address. Its access policy is independent of the restricted Cockpit
+internet address. Its access policy is independent of the configured Cockpit
 management network; public DNS and routing or forwarding are deployment
 prerequisites. Authentication and authorization must protect the endpoint.
 The development installer requires a public DNS hostname and explicit

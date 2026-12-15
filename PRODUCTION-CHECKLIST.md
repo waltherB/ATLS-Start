@@ -45,9 +45,11 @@ ARM64 KVM. An ARM64 KVM test target remains to be identified.
   `guest-ping` over the virtio-serial agent channel; the native ARM64 agent
   answered `guest-ping` in an isolated container. An ARM64 VM boot and runtime
   testing of VMware tools are still required.
-- [ ] Qualify the new console `atls-network` command on disposable AMD64 and
-  ARM64 VMs, including successful static configuration, restart persistence,
-  failure recovery, and access restricted to the trusted management network.
+- 2026-12-15: On disposable ARM64 and AMD64 VMs, the new console `atls-network` command
+  passed static IP configuration, allowed and denied Cockpit access, reboot
+  persistence and rollback after an injected firewall reload failure.
+- [ ] Qualify enrollment's all-IPv4 management default and a restricted CIDR
+  on disposable VMs, including firewall persistence and remote access tests.
 - 2026-12-14: the DHCP-fixed ISO was retested on vCenter 8.0.3 using UEFI,
   PVSCSI, and vmxnet3. It refused zero or two attached disks, and cancelling
   the one-disk prompt preserved the checked first 1 MiB of the OS VMDK. The

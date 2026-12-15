@@ -1,4 +1,5 @@
 import contextlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -28,6 +29,21 @@ UUID = "e4cbb751-97f8-33b5-b742-bfa8838d553e"
 
 
 class NetworkTests(unittest.TestCase):
+    def test_console_check_accepts_sudo_pty_but_rejects_ssh_pty(self) -> None:
+        for parent_terminal, expected in (("/dev/ttyAMA0", True), ("/dev/ttyS0", True),
+                                          ("/dev/pts/1", False)):
+            with self.subTest(parent_terminal=parent_terminal):
+                def link(path):
+                    return {"/proc/100/fd/0": "/dev/pts/0", "/proc/99/fd/0": parent_terminal}[path]
+
+                with (mock.patch.object(network.os, "isatty", return_value=True),
+                      mock.patch.object(network.os, "getpid", return_value=100),
+                      mock.patch.object(network.os, "readlink", side_effect=link),
+                      mock.patch.object(network.Path, "read_text", return_value="100 (sudo) S 99 0") as read):
+                    if not expected:
+                        read.side_effect = ["100 (sudo) S 99 0", "99 (sshd) S 1 0"]
+                    self.assertEqual(network.local_console(), expected)
+
     def test_address_validation(self) -> None:
         self.assertEqual(network.validated_settings("192.0.2.20/24", "192.0.2.1",
                                                    ["192.0.2.53"], None)[0], "192.0.2.20/24")
@@ -36,6 +52,17 @@ class NetworkTests(unittest.TestCase):
                                  ("192.0.2.20/24", "198.51.100.1")):
             with self.subTest(address=address), self.assertRaises((ValueError, network.setup.SetupError)):
                 network.validated_settings(address, gateway, ["192.0.2.53"], None)
+
+    def test_multiple_interface_addresses_are_not_removed(self) -> None:
+        interfaces = [{"ifname": "ens192", "addr_info": [
+            {"local": "192.0.2.10", "scope": "global"},
+            {"local": "192.0.2.11", "scope": "global"},
+        ]}]
+        with (mock.patch.object(network.setup, "run_json", return_value=interfaces),
+              mock.patch.object(network.setup, "command") as command):
+            with self.assertRaisesRegex(network.setup.SetupError, "additional global IPv4"):
+                network.network_profile("192.0.2.10")
+            command.assert_not_called()
 
     def exercise_change(self, fail_reload: bool = False) -> None:
         with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
@@ -145,6 +172,53 @@ class NetworkTests(unittest.TestCase):
             with mock.patch.object(network.setup, "MANAGEMENT_ZONE", path):
                 with self.assertRaisesRegex(network.setup.SetupError, "do not match"):
                     network.management_files("192.0.2.10", "192.0.2.20", None)
+
+    def test_unexpected_firewall_service_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "public.xml"
+            path.write_text(ZONE.replace("</zone>", '<service name="ssh"/>\n</zone>'))
+            with mock.patch.object(network.setup, "MANAGEMENT_ZONE", path):
+                with self.assertRaisesRegex(network.setup.SetupError, "unexpected rules or services"):
+                    network.management_files("192.0.2.10", "192.0.2.20", None)
+
+    def test_existing_all_ipv4_management_network_is_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            root = Path(work)
+            zone, ssh, listen, issue = (root / name for name in ("zone", "ssh", "listen", "issue"))
+            zone.write_text(ZONE.replace("192.0.2.0/24", "0.0.0.0/0"))
+            ssh.write_text("ListenAddress 192.0.2.10\n")
+            listen.write_text("[Container]\nExec=/container/label-run --address 192.0.2.10 --port 9090\n")
+            issue.write_text("https://192.0.2.10:9090/")
+            stack.enter_context(mock.patch.object(network.setup, "MANAGEMENT_ZONE", zone))
+            for name, path in (("SSH_CONFIG", ssh), ("COCKPIT_LISTEN", listen), ("ISSUE", issue)):
+                stack.enter_context(mock.patch.object(network, name, path))
+            files, cidr = network.management_files("192.0.2.10", "192.0.2.20", None)
+            self.assertEqual(cidr, "0.0.0.0/0")
+            self.assertEqual(files[zone].count('<source address="0.0.0.0/0"/>'), 2)
+
+    def test_confirmation_warns_if_existing_management_network_is_unrestricted(self) -> None:
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            zone = Path(work) / "zone"
+            zone.write_text(ZONE.replace("192.0.2.0/24", "0.0.0.0/0"))
+            stack.enter_context(mock.patch.object(network.setup, "MANAGEMENT_ZONE", zone))
+            stack.enter_context(mock.patch.object(network.sys, "argv", [
+                "atls-network", "--address", "192.0.2.20/24", "--gateway", "192.0.2.1",
+                "--dns", "192.0.2.53",
+            ]))
+            stack.enter_context(mock.patch.object(network.os, "geteuid", return_value=0))
+            stack.enter_context(mock.patch.object(network, "local_console", return_value=True))
+            stack.enter_context(mock.patch.object(network.setup, "appliance", return_value=True))
+            stack.enter_context(mock.patch.object(network.os, "open", return_value=123))
+            stack.enter_context(mock.patch.object(network.os, "close"))
+            stack.enter_context(mock.patch.object(network.fcntl, "flock"))
+            stack.enter_context(mock.patch("builtins.input", return_value="CANCEL"))
+            change = stack.enter_context(mock.patch.object(network, "change"))
+            stdout = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            self.assertEqual(network.main(), 1)
+            self.assertIn("Trusted management network: 0.0.0.0/0", stdout.getvalue())
+            self.assertIn("Warning:", stdout.getvalue())
+            change.assert_not_called()
 
     def test_existing_logging_configuration_is_refused_before_changes(self) -> None:
         with tempfile.TemporaryDirectory() as work:
