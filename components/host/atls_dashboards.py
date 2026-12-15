@@ -221,7 +221,7 @@ def provision_log_views(api: Api, pattern_id: str) -> None:
     dashboard_id = "atls-log-overview"
     if dashboard_id not in existing["dashboard"]:
         panels = [{
-            "version": "3.9.0", "type": "search", "panelIndex": str(index),
+            "version": "3.10.0", "type": "search", "panelIndex": str(index),
             "panelRefName": f"panel_{index}", "embeddableConfig": {},
             "gridData": {"x": (index % 2) * 24, "y": (index // 2) * 15,
                          "w": 24, "h": 15, "i": str(index)},

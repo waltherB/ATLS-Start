@@ -2,8 +2,8 @@
 set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-search_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a"
-vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+search_image="docker.io/opensearchproject/opensearch@sha256:0e48d603b6989584d182de97f2e431042d9a6de024eb548a2faee4771c44bee1"
+vector_image="docker.io/timberio/vector@sha256:f38b11a74abbf2f4ca9b73b239abc58534616f86a7cf574bc3805da81cf92a74"
 
 command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }

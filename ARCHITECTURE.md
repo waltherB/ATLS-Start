@@ -228,11 +228,10 @@ use a raw-capable input/framing path before parsing; do not reconstruct "raw"
 evidence from normalized fields. Any adapter requires an explicit design review.
 
 The initial supported syslog payloads are UTF-8. Non-UTF-8 payload support is
-explicitly excluded at the user's request; such records may be rejected before
-envelope capture and are not covered by raw/forensic preservation guarantees.
-Vector 0.60.0's octet-counting framer has this behavior, reproduced by isolated
-tests; it is an accepted limitation, not a release blocker. The separate LF-only
-TLS path also preserves binary bytes, but that does not expand the support scope.
+explicitly excluded at the user's request and is not covered by raw/forensic
+preservation guarantees. Isolated tests show that Vector 0.64.0 preserves an
+invalid UTF-8 octet-counted payload and the separate LF-only TLS path preserves
+binary bytes; this does not expand the support scope.
 Tests qualify TLS certificate rejection, TCP framing and a 65,536-byte payload
 limit, plus complete UDP datagrams up to the IPv4 maximum of 65,507 payload bytes.
 Visible rejection counters and configurable limits remain required before release.

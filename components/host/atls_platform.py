@@ -6,16 +6,16 @@ from pathlib import Path
 IMAGE_IDS = {
     "arm64": {
         "cockpit": "74d7df2bde914d1bfcca8b8e1ffdf8fccc29fe020192ac7c4873bf99381751a5",
-        "opensearch": "6363ec24ee7f784c1702b5c2f35700807d414de34c55c9f7a90e427f8f326c61",
-        "vector": "dad0f53c7dbd8585a6cb815ac1700119bb362e3dc47087064b82ca5f1c51eaee",
-        "dashboards": "b6c08f4209d0c86f1165e6965c51e8f2193a9c88592f677f74ffecb1681da532",
+        "opensearch": "15da44504fd754c818ddd2b8c2067da802075c38b038203c3283f670eb2f26cc",
+        "vector": "93d635c8c6ee4be95aa5bbc619c51bd511b3d447172c2b234b1c905ad0747b22",
+        "dashboards": "6439fd5f76f03931d401fc5403fd8049840c791a4fd8b7d3baf5040177f9f266",
         "rustfs": "76e467ade73b068c8ff814d870c37e6e4d704c95f9b40e7edca4d0ef06d458c1",
     },
     "amd64": {
         "cockpit": "0a6c8fd42630b2ed9269c05282c423c07116933c6092d900d2d6f98a3bcdd6c7",
-        "opensearch": "d7fb1e7bde3bdfe89c1066d8297621fe75af28d2c7e9dc9f3b8c7f2106537fba",
-        "vector": "f1099c8bbca2d0fb9b1172c29e7bd85d1153b26b70cbc39532080c3947268f59",
-        "dashboards": "915f73c969453b94b9d6799fe9cc299fb31ff756cb493c8ce3efbc31dabf1192",
+        "opensearch": "e4a2c787ea4683935fda54b05239ad4d768c8c9ccb0293d40a9ae15b8a8ee28d",
+        "vector": "1ba77c377f4d346ca23ce4285d8029522ce6c238cd1836fa43263e48e6f0804c",
+        "dashboards": "683c58d6c9cacd0ecf8e2964f1bf545246e7dc7da054d6b5b3d55313efeb8cf5",
         "rustfs": "4e6d414b92e62aa96a4a1b7bbe7e2f147f661ea23ffc11b3faef7e2c69a97b2e",
     },
 }

@@ -100,7 +100,7 @@ test("TLS listener preserves supported payloads and rejects invalid input", { ti
     const boundary = Buffer.alloc(65536, 0x78);
     const expected = [valid, unicode, boundary];
     if (octetCounting) {
-        expected.push(Buffer.from("embedded\nnewline\r\nkept"));
+        expected.push(Buffer.from("embedded\nnewline\r\nkept"), binary);
     } else {
         expected.push(binary, Buffer.from("carriage-return\rkept\r"));
     }
@@ -117,7 +117,6 @@ test("TLS listener preserves supported payloads and rejects invalid input", { ti
     assert.ok(result.every(event => event.transport === "syslog_tls" && event.event_id && event.received_at));
 
     await send([frame(Buffer.alloc(65537, 0x79))]);
-    if (octetCounting) await send([frame(binary)]);
     // A fresh connection must still work after an oversized/malformed frame.
     const marker = Buffer.from("after-rejection");
     await send([frame(marker)]);
@@ -126,7 +125,4 @@ test("TLS listener preserves supported payloads and rejects invalid input", { ti
     assert.equal((await events()).length, expected.length + 1,
         "Rejected connections or frames must not emit accepted/partial events");
     assert.equal(final.at(-1).original_payload_base64, marker.toString("base64"));
-    if (octetCounting) {
-        console.log("Expected exclusion: octet-counted non-UTF-8 payloads are unsupported");
-    }
 });

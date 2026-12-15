@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+image="docker.io/timberio/vector@sha256:f38b11a74abbf2f4ca9b73b239abc58534616f86a7cf574bc3805da81cf92a74"
 
 command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }

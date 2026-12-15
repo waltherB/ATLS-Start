@@ -176,6 +176,12 @@ prepared installations. Existing prepared configurations retain their original
 cluster name; there is no qualified upgrade or automatic migration for an
 already installed appliance.
 
+New builds pin OpenSearch 3.10.1, OpenSearch Dashboards 3.10.0, and Vector
+0.64.0. Isolated ARM64 and AMD64 tests used synthetic data; the AMD64
+3.9-to-3.10 upgrade and snapshot restore did not qualify a production rollback.
+The restore recreated security configuration separately and requires replay of
+events written after the snapshot.
+
 ## Build the foundation
 
 Requires Podman, access to `registry.redhat.io`, and appropriate Red Hat
@@ -192,9 +198,9 @@ python3 -m venv .cache/s3-download
 .cache/s3-download/bin/pip download --only-binary=:all: --require-hashes \
   -r requirements-s3.txt -d .cache/s3-wheels
 podman pull quay.io/cockpit/ws@sha256:74a49f766f55b2aaaf9d23c9b25aaa5763ddbc941ca6087fcecac24cf98cd909
-podman pull docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a
-podman pull docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25
-podman pull docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd
+podman pull docker.io/opensearchproject/opensearch@sha256:0e48d603b6989584d182de97f2e431042d9a6de024eb548a2faee4771c44bee1
+podman pull docker.io/timberio/vector@sha256:f38b11a74abbf2f4ca9b73b239abc58534616f86a7cf574bc3805da81cf92a74
+podman pull docker.io/opensearchproject/opensearch-dashboards@sha256:33cec52faeab18a0a766f13d2d3b47ec90c0d9ba5d698e68e61bc2865f3d9765
 podman pull docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d
 bash scripts/build-foundation container
 ```
@@ -628,7 +634,7 @@ images first. For ARM64:
 
 ```sh
 podman pull docker.io/rustfs/rustfs@sha256:cbe0f3db10595b7b5a9020f80b31430e9d92f69db7914e2d11fc5c14add0c25d
-podman pull docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25
+podman pull docker.io/timberio/vector@sha256:f38b11a74abbf2f4ca9b73b239abc58534616f86a7cf574bc3805da81cf92a74
 python tests/host/rustfs_security.py
 ```
 
@@ -636,7 +642,7 @@ For AMD64, use these images with the same test:
 
 ```sh
 podman pull docker.io/rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774
-podman pull docker.io/timberio/vector@sha256:73f0cd0e2c52f5d1f7bad12b1f3f2e9dbb375b469eec8c77fb5ae35c58a8a6d2
+podman pull docker.io/timberio/vector@sha256:505ae9239405e3ce0b0016671cc6dd5b488a69c18addc98339f352903942992c
 python tests/host/rustfs_security.py
 ```
 
@@ -847,10 +853,10 @@ ATLS_TEST_SEARCH_ENROLLMENT=yes bash scripts/test-opensearch-security
 ```
 
 The optional disposable Dashboards experiment additionally requires the pinned
-ARM64 `opensearch-dashboards` 3.9.0 image:
+ARM64 `opensearch-dashboards` 3.10.0 image:
 
 ```sh
-podman pull docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd
+podman pull docker.io/opensearchproject/opensearch-dashboards@sha256:33cec52faeab18a0a766f13d2d3b47ec90c0d9ba5d698e68e61bc2865f3d9765
 ATLS_TEST_SEARCH_ENROLLMENT=yes ATLS_TEST_DASHBOARDS=yes bash scripts/test-opensearch-security
 ```
 
@@ -996,7 +1002,7 @@ On an ARM64 Linux host with rootless Podman and `jq`, run the isolated Vector
 tests after pulling the pinned official test image:
 
 ```sh
-podman pull docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25
+podman pull docker.io/timberio/vector@sha256:f38b11a74abbf2f4ca9b73b239abc58534616f86a7cf574bc3805da81cf92a74
 bash scripts/test-vector
 ```
 
@@ -1033,7 +1039,7 @@ login are covered separately by the QCOW2 qualification above.
 To run the ARM64 Vector-to-OpenSearch compatibility test:
 
 ```sh
-podman pull docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a
+podman pull docker.io/opensearchproject/opensearch@sha256:0e48d603b6989584d182de97f2e431042d9a6de024eb548a2faee4771c44bee1
 bash scripts/test-opensearch-integration
 ```
 
@@ -1130,12 +1136,11 @@ the exact size boundary and boundary-plus-one rejection, post-rejection recovery
 and rejection of plaintext, missing/untrusted client certificates, wrong server
 names, and untrusted server certificates.
 
-**Accepted scope exclusion:** non-UTF-8 syslog payloads are unsupported, as
-requested. Vector 0.60.0's octet-counting decoder rejects these before the
-raw-envelope transform; they are not covered by raw/forensic preservation
-guarantees. A separate test reproduces this rejection while qualifying UTF-8
-octet counting and embedded newlines. This is no longer a release blocker.
-Visible rejection counters in Cockpit remain an acceptance gate.
+**Accepted scope exclusion:** non-UTF-8 syslog payloads remain unsupported and
+are not covered by raw/forensic preservation guarantees. Vector 0.64.0
+preserved an invalid UTF-8 octet-counted payload in the isolated TLS test;
+this does not qualify binary syslog support. Visible rejection counters in
+Cockpit remain an acceptance gate.
 
 ### Plain syslog on TCP and UDP 514
 

@@ -1,4 +1,4 @@
-# Test-only listener: this pinned decoder rejects non-UTF-8 before remapping.
+# Test-only listener for octet-counted TLS frames.
 sources:
   syslog_tls:
     type: socket

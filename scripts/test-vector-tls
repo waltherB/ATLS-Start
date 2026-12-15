@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+vector_image="docker.io/timberio/vector@sha256:f38b11a74abbf2f4ca9b73b239abc58534616f86a7cf574bc3805da81cf92a74"
 node_image="docker.io/library/node@sha256:dbfc182a6fa77abdfded8170166d26879e4ed30401683c2e46f1acd5ba55805d"
 for tool in podman openssl; do
     command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
@@ -103,7 +103,6 @@ for framing in character_delimited octet_counting; do
     podman logs "$container" >"$work/vector.log" 2>&1
     if [[ $framing == octet_counting ]]; then
         grep -q 'Frame length limit exceeded' "$work/vector.log"
-        grep -q 'Unable to decode message as UTF8' "$work/vector.log"
     else
         grep -q 'Discarding frame larger than max_length' "$work/vector.log"
     fi

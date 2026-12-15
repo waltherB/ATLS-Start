@@ -2,10 +2,10 @@
 set -euo pipefail
 
 project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-search_image="docker.io/opensearchproject/opensearch@sha256:f58e8a6015efc9bfcb524b986bbf9d407fcf5c66c73ab80e392f725ecefa3f2a"
-vector_image="docker.io/timberio/vector@sha256:454b277b44b40afde7441422dfd0c035c86ce122330c4cd60e8895f83af7bc25"
+search_image="docker.io/opensearchproject/opensearch@sha256:0e48d603b6989584d182de97f2e431042d9a6de024eb548a2faee4771c44bee1"
+vector_image="docker.io/timberio/vector@sha256:f38b11a74abbf2f4ca9b73b239abc58534616f86a7cf574bc3805da81cf92a74"
 node_image="docker.io/library/node@sha256:dbfc182a6fa77abdfded8170166d26879e4ed30401683c2e46f1acd5ba55805d"
-dashboards_image="docker.io/opensearchproject/opensearch-dashboards@sha256:1b3f295e8907ee25f8086e8bd3a15984adf8258f590d3e6fc3916fb4436c43fd"
+dashboards_image="docker.io/opensearchproject/opensearch-dashboards@sha256:33cec52faeab18a0a766f13d2d3b47ec90c0d9ba5d698e68e61bc2865f3d9765"
 helper_image="${ATLS_TEST_HELPER_IMAGE:-localhost/atls-start-foundation:dev-arm64}"
 prepared_search="${ATLS_TEST_SEARCH_ENROLLMENT:-no}"
 test_dashboards="${ATLS_TEST_DASHBOARDS:-no}"
