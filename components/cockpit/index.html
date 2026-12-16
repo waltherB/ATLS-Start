@@ -12,6 +12,10 @@
   <script defer src="setup.js"></script>
   <script defer src="search.js"></script>
   <script defer src="runtime.js"></script>
+  <script defer src="processing.js"></script>
+  <script defer src="interfaces.js"></script>
+  <script defer src="interface-config.js"></script>
+  <script defer src="listeners.js"></script>
   <script defer src="dashboards.js"></script>
   <script defer src="archive.js"></script>
 </head>
@@ -153,6 +157,135 @@
         </fieldset>
       </form>
       <p id="runtime-error" role="alert"></p>
+      <h3>Detected network interfaces</h3>
+      <p>This inventory is read-only and shows reported IPv4 and IPv6 addresses. It does not configure
+        interfaces or listeners; an address being listed does not prove that it is reachable.</p>
+      <button id="interfaces-refresh" type="button">Refresh interfaces</button>
+      <p id="interfaces-status" role="status">Open this page to inspect interfaces.</p>
+      <ul id="interfaces-list" aria-label="Detected network interfaces"></ul>
+      <p id="interfaces-error" role="alert"></p>
+      <h3>Configure interface addressing (experimental)</h3>
+      <p>Only active Ethernet connections bound to the selected interface are supported.
+        Interfaces with primary ingest addresses, additional listeners, gateways, DNS, routes or routing
+        rules are refused, except that existing IPv4 routing and DNS are preserved on the management interface.
+        This configures changed address families without default routes or automatic DNS.
+        On the management interface only IPv6 can be changed; its IPv4 connection remains unchanged.</p>
+      <p>Changes are temporary until confirmed; an active NetworkManager checkpoint rolls back after five minutes.
+        Check the addresses and connectivity before confirming. If the checkpoint ends or confirmation is
+        interrupted, inspect the active and saved settings; test on a disposable appliance before production use.</p>
+      <button id="ifconfig-refresh" type="button">Check interface change</button>
+      <p id="ifconfig-status" role="status">Open this page to inspect interface configuration.</p>
+      <fieldset id="ifconfig-select-fields" disabled>
+        <legend>Select an interface</legend>
+        <label for="ifconfig-interface">Interface</label>
+        <select id="ifconfig-interface"></select>
+        <button id="ifconfig-inspect" type="button">Inspect selected interface</button>
+      </fieldset>
+      <form id="ifconfig-form">
+        <fieldset id="ifconfig-fields" disabled>
+          <legend>Configure addressing</legend>
+          <label for="ifconfig-ipv4-method">IPv4</label>
+          <select id="ifconfig-ipv4-method"><option value="auto">DHCP</option><option value="manual">Static</option><option value="keep">Leave unchanged</option></select>
+          <label for="ifconfig-ipv4-address">Static IPv4 address with prefix (blank for DHCP)</label>
+          <input id="ifconfig-ipv4-address" type="text" autocomplete="off" placeholder="192.0.2.20/24">
+          <label for="ifconfig-ipv6-method">IPv6</label>
+          <select id="ifconfig-ipv6-method"><option value="auto">Automatic</option><option value="manual">Static</option></select>
+          <label for="ifconfig-ipv6-address">Static IPv6 address with prefix (blank for automatic)</label>
+          <input id="ifconfig-ipv6-address" type="text" autocomplete="off" placeholder="2001:db8::20/64">
+          <label for="ifconfig-confirmation">Type CONFIGURE INTERFACE</label>
+          <input id="ifconfig-confirmation" type="text" autocomplete="off" spellcheck="false">
+          <button type="submit">Apply temporarily</button>
+        </fieldset>
+      </form>
+      <fieldset id="ifconfig-pending" disabled>
+        <legend>Finish or inspect the interface change</legend>
+        <p id="ifconfig-details"></p>
+        <label for="ifconfig-finish-confirmation">Type CONFIRM INTERFACE, CANCEL INTERFACE, or ACKNOWLEDGE INTERFACE</label>
+        <input id="ifconfig-finish-confirmation" type="text" autocomplete="off" spellcheck="false">
+        <button id="ifconfig-confirm" type="button">Confirm and save</button>
+        <button id="ifconfig-cancel" type="button">Roll back now</button>
+        <button id="ifconfig-acknowledge" type="button">Acknowledge ended checkpoint</button>
+      </fieldset>
+      <p id="ifconfig-error" role="alert"></p>
+      <h3>Additional syslog listeners</h3>
+      <p>Add TCP, UDP or mutual-TLS listeners on any detected interface, including the management interface.
+        Each listener follows that interface's ready global IPv4 or IPv6 addresses. Changes are checked
+        approximately once per minute and can briefly interrupt all ingest; TCP senders must retry and
+        UDP can be lost. Each listener uses its transport's search settings unless independently configured.</p>
+      <p>An existing initial plaintext or mutual-TLS listener is required. Additional TLS listeners share the
+        existing mutual-TLS certificate and client CA; the certificate must cover every bound IP address.
+        If an interface obtains an uncovered IP, the guard stops all ingest and requires recovery inspection.
+        Sender CIDRs restrict the appliance firewall;
+        plaintext senders are not authenticated.</p>
+      <p>Additional listeners are experimental and have not yet been qualified on an appliance.
+        Test on a disposable appliance before production use.</p>
+      <button id="listeners-refresh" type="button">Check additional listeners</button>
+      <p id="listeners-status" role="status">Open this page to inspect additional listeners.</p>
+      <ul id="listeners-list" aria-label="Additional listeners"></ul>
+      <form id="listeners-form">
+        <fieldset id="listeners-fields" disabled>
+          <legend>Add or remove an additional listener</legend>
+          <label for="listeners-name">Unique listener name (lowercase letters, digits, underscore)</label>
+          <input id="listeners-name" type="text" maxlength="24" autocomplete="off">
+          <label for="listeners-interface">Interface</label>
+          <select id="listeners-interface"></select>
+          <label for="listeners-family">Address family</label>
+          <select id="listeners-family"><option value="4">IPv4</option><option value="6">IPv6</option></select>
+          <label for="listeners-protocol">Protocol</label>
+          <select id="listeners-protocol"><option value="tcp">TCP</option><option value="udp">UDP</option>
+            <option value="tls">Mutual TLS (shared credentials)</option></select>
+          <label for="listeners-port">Port</label>
+          <input id="listeners-port" type="number" min="1" max="65535" step="1" value="514">
+          <label for="listeners-cidr">Trusted sender CIDR</label>
+          <input id="listeners-cidr" type="text" autocomplete="off" placeholder="192.0.2.0/24 or 2001:db8::/32">
+          <label for="listeners-confirmation">Type CONFIGURE LISTENERS</label>
+          <input id="listeners-confirmation" type="text" autocomplete="off" spellcheck="false">
+          <button type="submit">Add listener</button>
+          <label for="listeners-remove-name">Listener to remove</label>
+          <select id="listeners-remove-name"></select>
+          <button id="listeners-remove" type="button">Remove selected listener</button>
+        </fieldset>
+      </form>
+      <p id="listeners-error" role="alert"></p>
+      <h3>Search processing</h3>
+      <p>Each existing syslog input has its own search processing settings. OpenSearch Cisco extraction recognizes
+        <code>%FACILITY-SEVERITY-MNEMONIC:</code> in parsed syslog messages. These settings affect
+        search copies only; the local archive retains the original envelope. Custom VRL can alter,
+        discard or duplicate search events. VRL errors are logged and the unmodified search copy is indexed.</p>
+      <p>Changes briefly stop ingest; TCP senders must retry and UDP can be lost. If a change fails,
+        inspect runtime status before recovery. New fields are mapped automatically on new installations;
+        incompatible types or too many fields can cause search indexing failures. Existing installations
+        are not migrated. Disable an additional listener's independent settings before removing it.</p>
+      <button id="processing-refresh" type="button">Check search processing</button>
+      <p id="processing-status" role="status">Open this page to check search processing.</p>
+      <form id="processing-form">
+        <fieldset id="processing-fields" disabled>
+          <legend>Configure search processing</legend>
+          <h4>Plaintext TCP</h4>
+          <label for="processing-tcp-label">Source label (optional)</label>
+          <input id="processing-tcp-label" type="text" maxlength="128">
+          <label><input id="processing-tcp-cisco" type="checkbox"> Extract standard Cisco syslog fields</label>
+          <label for="processing-tcp-vrl">Custom VRL (optional; maximum 16 KiB)</label>
+          <textarea id="processing-tcp-vrl" rows="5" cols="70" spellcheck="false"></textarea>
+          <h4>Plaintext UDP</h4>
+          <label for="processing-udp-label">Source label (optional)</label>
+          <input id="processing-udp-label" type="text" maxlength="128">
+          <label><input id="processing-udp-cisco" type="checkbox"> Extract standard Cisco syslog fields</label>
+          <label for="processing-udp-vrl">Custom VRL (optional; maximum 16 KiB)</label>
+          <textarea id="processing-udp-vrl" rows="5" cols="70" spellcheck="false"></textarea>
+          <h4>Mutual TLS</h4>
+          <label for="processing-tls-label">Source label (optional)</label>
+          <input id="processing-tls-label" type="text" maxlength="128">
+          <label><input id="processing-tls-cisco" type="checkbox"> Extract standard Cisco syslog fields</label>
+          <label for="processing-tls-vrl">Custom VRL (optional; maximum 16 KiB)</label>
+          <textarea id="processing-tls-vrl" rows="5" cols="70" spellcheck="false"></textarea>
+          <div id="processing-listener-settings"></div>
+          <label for="processing-confirmation">Type CONFIGURE SEARCH PROCESSING</label>
+          <input id="processing-confirmation" type="text" autocomplete="off" spellcheck="false" required>
+          <button type="submit">Validate and configure search processing</button>
+        </fieldset>
+      </form>
+      <p id="processing-error" role="alert"></p>
       <h3>Mutual TLS syslog - TCP 6514</h3>
       <p>After logging activation, import a server certificate/full chain, its unencrypted private key,
         and one trusted root CA certificate. The server chain must verify against this CA and cover the

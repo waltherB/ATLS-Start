@@ -24,7 +24,11 @@ podman run --rm --pull=never --network none --security-opt label=disable \
     --env SETUP_JS=/component/setup.js \
     --env SEARCH_JS=/component/search.js \
     --env RUNTIME_JS=/component/runtime.js \
+    --env PROCESSING_JS=/component/processing.js \
+    --env INTERFACES_JS=/component/interfaces.js \
+    --env IFCONFIG_JS=/component/interface-config.js \
+    --env LISTENERS_JS=/component/listeners.js \
     --env DASHBOARDS_JS=/component/dashboards.js \
     --env ARCHIVE_JS=/component/archive.js \
     --env FORENSICS_JS=/component/forensics.js \
-    "$image" node --test /tests/status.test.cjs /tests/health.test.cjs /tests/setup.test.cjs /tests/search.test.cjs /tests/runtime.test.cjs /tests/dashboards.test.cjs /tests/archive.test.cjs /tests/forensics.test.cjs
+    "$image" node --test /tests/status.test.cjs /tests/health.test.cjs /tests/setup.test.cjs /tests/search.test.cjs /tests/runtime.test.cjs /tests/processing.test.cjs /tests/interfaces.test.cjs /tests/ifconfig.test.cjs /tests/listeners.test.cjs /tests/dashboards.test.cjs /tests/archive.test.cjs /tests/forensics.test.cjs

@@ -22,7 +22,7 @@ else:
 SSH_CONFIG = Path("/etc/ssh/sshd_config.d/00-atls.conf")
 COCKPIT_LISTEN = Path("/etc/containers/systemd/atls-cockpit.container.d/10-listen.conf")
 ISSUE = Path("/etc/issue.d/atls.issue")
-JOURNAL = Path("/var/lib/atls/network-change.json")
+JOURNAL = setup.NETWORK_CHANGE_JOURNAL
 NMCLI = "/usr/bin/nmcli"
 IP = "/usr/sbin/ip"
 PROPERTIES = ("ipv4.method", "ipv4.addresses", "ipv4.gateway", "ipv4.dns",
@@ -166,6 +166,32 @@ def snapshot(paths: list[Path], uuid: str) -> dict[str, object]:
     return {"uuid": uuid, "network": profile_settings(uuid), "files": files}
 
 
+def verify_restored(uuid: str, values: dict[str, str], files: dict[str, object]) -> None:
+    for name, saved in files.items():
+        if not isinstance(saved, dict):
+            raise setup.SetupError("Invalid network recovery file metadata")
+        path = Path(name)
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or path.read_text() != saved["text"] or
+                stat.S_IMODE(info.st_mode) != saved["mode"] or
+                info.st_uid != saved["uid"] or info.st_gid != saved["gid"]):
+            raise setup.SetupError(f"Restored management file does not match the recovery journal: {name}")
+    if profile_settings(uuid) != values:
+        raise setup.SetupError("The restored NetworkManager profile does not match the recovery journal")
+    address, trusted = atls_dashboards.management_endpoint(setup.MANAGEMENT_ZONE.read_text())
+    device, active_uuid = network_profile(address)
+    if active_uuid != uuid:
+        raise setup.SetupError(f"The restored management address is on a different connection: {device}")
+    for port in (22, 9090):
+        rule = (f'rule family="ipv4" source address="{trusted}" destination address="{address}" '
+                f'port port="{port}" protocol="tcp" accept')
+        if not setup.firewall_query(rule) or not setup.firewall_query(rule, permanent=True):
+            raise setup.SetupError(f"The restored management firewall rule for port {port} is missing")
+    for service in ("sshd.service", "atls-cockpit.service"):
+        setup.command(["/usr/bin/systemctl", "is-active", "--quiet", service])
+    verify_listeners(address)
+
+
 def restore(journal: dict[str, object]) -> None:
     if set(journal) != {"uuid", "network", "files"} or not isinstance(journal["uuid"], str) or not re.fullmatch(
         r"[0-9a-fA-F-]{36}", journal["uuid"]
@@ -178,6 +204,7 @@ def restore(journal: dict[str, object]) -> None:
     if (set(values) != set(PROPERTIES) or not all(isinstance(value, str) for value in values.values()) or
             set(files) != expected):
         raise setup.SetupError("Invalid network recovery journal contents")
+    network_values = {name: value for name, value in values.items() if isinstance(value, str)}
     for saved in files.values():
         if (not isinstance(saved, dict) or set(saved) != {"text", "mode", "uid", "gid"} or
                 not isinstance(saved["text"], str) or
@@ -193,7 +220,7 @@ def restore(journal: dict[str, object]) -> None:
         except (OSError, setup.SetupError) as error:
             errors.append(f"{name}: {error}")
     try:
-        modify_profile(journal["uuid"], values)
+        modify_profile(journal["uuid"], network_values)
         setup.command([NMCLI, "connection", "up", "uuid", journal["uuid"]])
     except (OSError, setup.SetupError) as error:
         errors.append(f"NetworkManager: {error}")
@@ -210,6 +237,10 @@ def restore(journal: dict[str, object]) -> None:
             errors.append(f"{' '.join(args)}: {error}")
     if errors:
         raise setup.SetupError("Rollback incomplete; retain the recovery journal: " + "; ".join(errors))
+    try:
+        verify_restored(journal["uuid"], network_values, files)
+    except (OSError, ValueError, ET.ParseError, setup.SetupError) as error:
+        raise setup.SetupError(f"Rollback could not be verified; retain the recovery journal: {error}") from error
     JOURNAL.unlink()
 
 
@@ -222,7 +253,7 @@ def verify_listeners(address: str) -> None:
         if expected <= listeners:
             return
         if time.monotonic() >= deadline:
-            raise setup.SetupError("SSH or Cockpit did not bind the new management address")
+            raise setup.SetupError("SSH or Cockpit did not bind the requested management address")
         time.sleep(1)
 
 
@@ -249,6 +280,8 @@ def change(address: str, gateway: str, dns: list[str], trusted: str | None) -> s
     new = str(ipaddress.IPv4Interface(interface).ip)
     if JOURNAL.exists():
         raise setup.SetupError("An unfinished network change exists; run atls-network --rollback")
+    if setup.interface_change_pending():
+        raise setup.SetupError("Finish or inspect the pending interface change first")
     for path in (setup.RUNTIME_STATE, setup.DASHBOARDS_STATE, setup.SYSLOG_TLS_STATE,
                  setup.SYSLOG_TLS_OVERRIDE, setup.ETC / "enrolled", setup.ETC / "runtime-ready"):
         if path.exists():

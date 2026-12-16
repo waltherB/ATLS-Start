@@ -28,6 +28,27 @@ run_vector validate --no-environment /component/envelope.yaml /component/health-
     /component/archive-sink.yaml
 run_vector test /component/envelope.yaml /tests/stdin.yaml /tests/test-pipeline.yaml
 
+temporary=$(mktemp -d)
+trap 'rm -f -- "$temporary/processing.yaml"; rmdir -- "$temporary"' EXIT
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$project_dir" python3 -c '
+from components.host import atls_setup
+settings = atls_setup.search_processing({
+    "inputs": {
+        "syslog_tcp": {"label": "edge", "cisco": False, "vrl": "if .failure == \"abort\" { .changed = true; abort } else if .failure == \"error\" { .changed = true; .number = parse_int!(.invalid) } else { .custom_processed = \"tcp\" }"},
+        "syslog_udp": {"label": "", "cisco": True, "vrl": ".custom_processed = \"udp\""},
+        "syslog_tls": {"label": "secure", "cisco": True, "vrl": ".custom_processed = \"tls\""},
+    },
+    "listeners": {
+        "branch": {"label": "branch", "cisco": True, "vrl": "if .failure == \"error\" { .changed = true; .number = parse_int!(.invalid) } else { .custom_processed = \"branch\" }"},
+    },
+})
+print(atls_setup.search_processing_yaml(settings))
+' > "$temporary/processing.yaml"
+podman run --rm --pull=never --network none --security-opt label=disable \
+    --volume "$temporary/processing.yaml:/processing.yaml:ro" \
+    --volume "$project_dir/tests/vector:/tests:ro" \
+    "$image" test /processing.yaml /tests/search-processing.yaml
+
 output=$(printf 'invalid:\377\n' | run_vector \
     --config /component/envelope.yaml --config /tests/stdin.yaml \
     --config /tests/test-pipeline.yaml)

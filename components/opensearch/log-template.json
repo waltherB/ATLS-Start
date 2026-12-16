@@ -7,12 +7,14 @@
       "index.default_pipeline": "atls-log-enrichment-v1"
     },
     "mappings": {
-      "dynamic": "strict",
+      "dynamic": true,
       "properties": {
         "event_id": { "type": "keyword" },
         "received_at": { "type": "date" },
         "source_address": { "type": "keyword" },
         "transport": { "type": "keyword" },
+        "source_label": { "type": "keyword" },
+        "atls_skip_cisco": { "type": "boolean" },
         "original_payload_base64": { "type": "binary" },
         "parse_status": { "type": "keyword" },
         "log_profile": { "type": "keyword" },

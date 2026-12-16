@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import ipaddress
 import json
 import math
 import os
@@ -10,9 +11,10 @@ import urllib.error
 import urllib.request
 
 if __package__:
-    from . import atls_archive, atls_search, atls_setup as setup
+    from . import atls_archive, atls_dashboards, atls_search, atls_setup as setup
 else:
     import atls_archive
+    import atls_dashboards
     import atls_search
     import atls_setup as setup
 
@@ -113,6 +115,23 @@ class Collector:
         if not value:
             raise ValueError(f"No systemd status for {name}")
         return value
+
+    def check_management(self) -> None:
+        if not (setup.ETC / "console-enrolled").exists():
+            return
+        address, _ = atls_dashboards.management_endpoint(setup.MANAGEMENT_ZONE.read_text())
+        interfaces = setup.network_inventory()
+        if not any(
+            interface["up"] is True and any(
+                item["family"] == 4 and item["scope"] == "global" and item["ready"] is True and
+                str(ipaddress.ip_interface(item["address"]).ip) == address
+                for item in interface["addresses"]
+            )
+            for interface in interfaces
+        ):
+            self.alert("management.address", "critical", "Management address is unavailable",
+                       f"The enrolled management address {address} is not assigned to an active interface.",
+                       "Use the VM console to inspect DHCP and management network recovery.")
 
     def check_runtime(self) -> None:
         if not setup.RUNTIME_STATE.exists():
@@ -223,12 +242,24 @@ class Collector:
                            "Inspect atls-vector.service and the configured listeners.")
             self.failed.add("ingest")
             return
-        for address, port, protocol in setup.listener_endpoints(config):
+        endpoints = setup.listener_endpoints(config)
+        additional, bindings = setup.additional_listener_state(record)
+        bound_names = {item["name"] for item in bindings}
+        for item in additional:
+            if item["name"] not in bound_names:
+                self.alert(f'ingest.listener-waiting.{item["name"]}', "warning",
+                           "Additional listener is waiting for an address",
+                           f'{item["name"]} has no ready global IPv{item["family"]} address on {item["interface"]}.',
+                           "Check the interface and its address configuration.")
+        for address, port, protocol in endpoints:
             addresses = setup.command(["/usr/sbin/ss", "--no-header", "--listening", "--numeric",
                                        f"--{protocol}"], timeout=10).split()
-            if f"{address}:{port}" not in addresses:
-                self.alert(f"ingest.listener.{protocol}.{port}", "critical", f"{protocol.upper()} {port} listener is not bound",
-                           "The configured syslog listener is not present.",
+            if setup.listener_socket_address(address, port) not in addresses:
+                duplicate = sum(1 for _, candidate_port, candidate_protocol in endpoints
+                                if (candidate_port, candidate_protocol) == (port, protocol)) > 1
+                suffix = f".{address}" if duplicate else ""
+                self.alert(f"ingest.listener.{protocol}.{port}{suffix}", "critical", f"{protocol.upper()} {port} listener is not bound",
+                           f"The configured syslog listener on {address} is not present.",
                            "Inspect Vector logs and the ingest address.")
         files = setup.mapping(record.get("files"), "Runtime manifest")
         if "vector/health-metrics.yaml" not in files:
@@ -262,7 +293,8 @@ class Collector:
                 kind = "unparsed"
             elif name == "vector_component_errors_total" and component in ("search", "archive"):
                 kind = f"{component}-errors"
-            elif name == "vector_component_errors_total" and component in ("syslog_tcp", "syslog_udp", "syslog_tls"):
+            elif name == "vector_component_errors_total" and (
+                    component in ("syslog_tcp", "syslog_udp", "syslog_tls") or component.startswith("extra_")):
                 kind = f"{component}-receiver-errors"
             elif name == "vector_component_discarded_events_total" and component not in ("atls_health_metrics", "atls_internal_metrics"):
                 kind = f"{component or 'unknown'}-discarded"
@@ -401,6 +433,7 @@ class Collector:
 
 def collect() -> dict:
     collector = Collector(read_state(), int(time.time()))
+    collector.check("management", collector.check_management)
     collector.check("runtime", collector.check_runtime)
     collector.check("certificates", collector.check_certificates)
     state = collector.finish()

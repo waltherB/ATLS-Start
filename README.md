@@ -151,7 +151,7 @@ access is required. Active incidents and up to 100 recovered incidents are
 stored locally and changes are written to the system journal. A missing, stale,
 or unreadable report is shown as monitoring unavailable.
 
-Checks include configured service and listener states, disk quota and OS
+Checks include the enrolled management address, configured service and listener states, disk quota and OS
 usage, Vector sink errors and buffer usage, receiver errors and discarded
 events, unparsed syslog, failed OpenSearch ISM actions, archive service and
 lifecycle configuration, and certificate expiry. Disk and queue warnings begin
@@ -416,7 +416,12 @@ customer certificates and inconsistent manually edited management configuration.
 It does not configure IPv6. If a change
 fails, it attempts to restore the prior configuration. If interrupted or rollback
 fails, use `sudo atls-network --rollback` from the VM console; do not remove its
-recovery journal. Existing images do not include this command; rebuilding is
+recovery journal. Recovery retains the journal if the restored profile, address,
+firewall rules or local management listeners cannot be verified; local checks do
+not prove remote connectivity. Until recovery completes, interface changes, logging
+activation, listener configuration, Dashboards installation and certificate
+replacement or renewal are blocked to protect the saved configuration.
+Existing images do not include this command; rebuilding is
 required. Isolated ARM64 and AMD64 VM tests passed address change, allowed and
 denied Cockpit access, reboot persistence and an injected-failure rollback.
 This is development validation, not customer release qualification.
@@ -914,6 +919,65 @@ automatically on subsequent boots. Do not activate again after a reboot or image
 update. TLS on TCP 6514 is configured separately after this one-time initialization;
 an empty plaintext listener plan does not mean an installed TLS listener is disabled.
 
+On newly prepared installations, **Logging > Search processing** configures a label,
+Cisco classification choice, and custom Vector Remap Language (VRL) independently
+for each existing TCP, UDP and mutual-TLS syslog input. Cisco recognition uses the existing
+OpenSearch enrichment pipeline; it is enabled by default. Local archive events
+continue to use the original envelope. VRL runtime errors are logged to the
+Vector journal and the unmodified search copy is indexed. Intentional drops or
+duplicates are not errors. Invalid VRL is rejected before ingest is stopped.
+Applying a valid change briefly stops ingest; TCP senders must retry and UDP
+may be lost. An interrupted or failed change needs runtime recovery inspection.
+
+New search installations allow automatic mapping of custom fields. Conflicting
+field types, mapping limits, or changes to required fields can cause indexing
+failures; monitor search sink errors and test custom transforms first. This
+feature verifies the active index, rollover template, and enrichment pipeline;
+previously prepared installations are not migrated. Rebuild the appliance image
+for these controls.
+
+**Logging > Additional listeners** can add named TCP, UDP or mutual-TLS inputs on
+detected interfaces, using IPv4 or IPv6 and a trusted sender CIDR. They inherit
+their transport's search processing unless an independent label, Cisco choice and
+VRL transform are configured in **Search processing**. Disable an independent
+setting before removing its listener. The guard checks interface addresses about
+once per minute and reconfigures listeners when they change, briefly interrupting
+all ingest. This feature is experimental and has not been qualified on an
+appliance; test it on a disposable appliance before production use. A configured
+initial plaintext or TLS listener is required. Additional TLS listeners require
+the existing TLS configuration and share its certificate, key and trusted client
+CA. Its certificate must include each bound listener IP as an IP subject
+alternative name; replacement certificates must cover the existing and current
+interface addresses. If an address changes to one not covered by the certificate,
+the guard stops ingest and requires recovery inspection.
+
+The experimental **Configure interface addressing** section supports DHCP or
+static IPv4 and automatic or static IPv6 on active, interface-bound Ethernet
+connections. On the management interface it permits IPv6 changes only, preserving
+the IPv4 connection; changes to management IPv4 and automatic tracking of its
+DHCP address are not yet implemented. It refuses primary-ingest interfaces,
+interfaces with additional listeners, secondary connections with configured
+gateways, DNS, routes or routing rules, and management connections with those
+settings configured for IPv6. Changes disable default
+routes and automatic DNS for changed address families. Remove additional listeners before changing that
+interface and recreate them afterward. A NetworkManager checkpoint rolls back
+unconfirmed temporary changes after five minutes; inspect connectivity and
+confirm to persist them. If a checkpoint has ended or confirmation was
+interrupted, inspect the active and saved connection before acknowledging it.
+The recovery journal persists across reboot; an ended checkpoint does not prove
+which settings were saved, particularly if reboot interrupted confirmation.
+If an older experimental image left an interface change pending, return to that
+image to inspect or cancel it before using the updated controller.
+This controller has not been qualified on an appliance; test on a disposable appliance before
+production use.
+
+`bash scripts/test-network-checkpoints` exercises static dual-stack checkpoints,
+timeout, NetworkManager restart, rollback and confirmation, including preserving
+management IPv4, using dummy interfaces in a rootless, network-isolated container.
+An isolated ARM64 VM also passed a static management IPv6 change with DHCP IPv4,
+Cockpit connectivity and reboot. These tests do not qualify DHCP lease changes,
+SLAAC or general appliance recovery.
+
 Activation loads the offline archives and verifies the expected image IDs,
 creates only the normal node/Vector Podman secrets, installs root-owned runtime
 configuration, and starts the OpenSearch Quadlet. A short-lived, non-root, capability-dropped
@@ -1034,7 +1098,9 @@ bash scripts/test-cockpit-web
 This tests the non-root, read-only runtime, ephemeral account home, configuration
 mounts, and TLS endpoint. Its fixture mounts disable SELinux labels only for the
 isolated test; it changes no host users or services. Certificate trust and host
-login are covered separately by the QCOW2 qualification above.
+login are covered separately by the QCOW2 qualification above. If the host has
+no `/usr/lib/os-release`, the test uses the web-service image's OS metadata;
+this fallback does not validate the appliance's OS metadata.
 
 To run the ARM64 Vector-to-OpenSearch compatibility test:
 

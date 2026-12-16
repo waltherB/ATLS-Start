@@ -4,7 +4,7 @@
     {
       "grok": {
         "field": "syslog.appname",
-        "if": "ctx.parse_status == 'parsed' && ctx.cisco == null && ctx.syslog != null && ctx.syslog.appname != null",
+        "if": "ctx.atls_skip_cisco != true && ctx.parse_status == 'parsed' && ctx.cisco == null && ctx.syslog != null && ctx.syslog.appname != null",
         "patterns": [
           "^%%{CISCO_FACILITY:cisco.facility}-%{CISCO_SEVERITY:cisco.severity}-%{CISCO_MNEMONIC:cisco.mnemonic}$",
           "[\\s\\S]*"
@@ -33,7 +33,7 @@
     {
       "grok": {
         "field": "syslog.message",
-        "if": "ctx.parse_status == 'parsed' && ctx.cisco == null && ctx.syslog != null && ctx.syslog.message != null",
+        "if": "ctx.atls_skip_cisco != true && ctx.parse_status == 'parsed' && ctx.cisco == null && ctx.syslog != null && ctx.syslog.message != null",
         "patterns": [
           "[\\s\\S]*?(?:^|\\s)%%{CISCO_FACILITY:cisco.facility}-%{CISCO_SEVERITY:cisco.severity}-%{CISCO_MNEMONIC:cisco.mnemonic}:",
           "[\\s\\S]*"
@@ -49,7 +49,7 @@
       "set": {
         "field": "log_profile",
         "value": "cisco",
-        "if": "ctx.cisco != null && ctx.cisco.facility != null"
+        "if": "ctx.atls_skip_cisco != true && ctx.cisco != null && ctx.cisco.facility != null"
       }
     },
     {

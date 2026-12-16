@@ -1,0 +1,9 @@
+sinks:
+  test_search_output:
+    type: file
+    inputs:
+      - search_custom
+      - search_custom_failed
+    path: /output/search-events.jsonl
+    encoding:
+      codec: json

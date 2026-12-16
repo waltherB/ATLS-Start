@@ -1,0 +1,162 @@
+sources:
+  test_source:
+    type: demo_logs
+    format: syslog
+
+transforms:
+  raw_envelope:
+    type: remap
+    inputs: [test_source]
+    source: 'if exists(.test_listener) { %atls_listener = del(.test_listener) }'
+
+sinks:
+  test_search:
+    type: console
+    inputs: [search_custom, search_custom_failed]
+    encoding:
+      codec: json
+  test_archive:
+    type: console
+    inputs: [raw_envelope]
+    encoding:
+      codec: json
+
+tests:
+  - name: Cisco selection and label affect only the search branch
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          transport: syslog_tcp
+          syslog:
+            message: "%SEC-6-IPACCESSLOGP: permitted a packet"
+          failure: none
+    outputs:
+      - extract_from: search_custom
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.source_label, "edge")
+              assert_eq!(.atls_skip_cisco, true)
+              assert_eq!(.custom_processed, "tcp")
+      - extract_from: raw_envelope
+        conditions:
+          - type: vrl
+            source: |
+              assert!(!exists(.source_label))
+              assert!(!exists(.cisco))
+              assert!(!exists(.atls_skip_cisco))
+              assert!(!exists(.custom_processed))
+              assert_eq!(.syslog.message, "%SEC-6-IPACCESSLOGP: permitted a packet")
+  - name: Non-Cisco messages are retained
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          transport: syslog_udp
+          syslog:
+            message: ordinary message
+          failure: none
+    outputs:
+      - extract_from: search_custom
+        conditions:
+          - type: vrl
+            source: |
+              assert!(!exists(.cisco))
+              assert!(!exists(.source_label))
+              assert!(!exists(.atls_skip_cisco))
+              assert_eq!(.custom_processed, "udp")
+  - name: TLS input uses its own label and custom processing
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          transport: syslog_tls
+          syslog:
+            message: ordinary message
+    outputs:
+      - extract_from: search_custom
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.source_label, "secure")
+              assert!(!exists(.atls_skip_cisco))
+              assert_eq!(.custom_processed, "tls")
+  - name: Additional listener overrides its transport without altering the archive
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          transport: syslog_tcp
+          test_listener: branch
+          syslog:
+            message: ordinary message
+    outputs:
+      - extract_from: search_custom
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.source_label, "branch")
+              assert!(!exists(.atls_skip_cisco))
+              assert_eq!(.custom_processed, "branch")
+      - extract_from: raw_envelope
+        conditions:
+          - type: vrl
+            source: |
+              assert!(!exists(.source_label))
+              assert!(!exists(.custom_processed))
+              assert!(!exists(.test_listener))
+  - name: Additional listener failure restores its search copy
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          transport: syslog_tcp
+          test_listener: branch
+          failure: error
+          invalid: not-a-number
+    outputs:
+      - extract_from: search_custom_failed
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.source_label, "branch")
+              assert_eq!(.invalid, "not-a-number")
+              assert!(!exists(.changed))
+  - name: Aborting custom processing restores the search event
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          transport: syslog_tcp
+          syslog:
+            message: ordinary message
+          failure: abort
+    outputs:
+      - extract_from: search_custom_failed
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.source_label, "edge")
+              assert_eq!((.syslog.message), "ordinary message")
+              assert!(!exists(.changed))
+              assert!(!exists(.metadata))
+  - name: Runtime VRL errors restore the search event
+    inputs:
+      - insert_at: raw_envelope
+        type: log
+        log_fields:
+          transport: syslog_tcp
+          syslog:
+            message: ordinary message
+          failure: error
+          invalid: not-a-number
+    outputs:
+      - extract_from: search_custom_failed
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.source_label, "edge")
+              assert_eq!(.invalid, "not-a-number")
+              assert!(!exists(.changed))
+              assert!(!exists(.metadata))

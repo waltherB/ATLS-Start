@@ -267,6 +267,10 @@ users, strict envelope mappings, and a pre-provisioned write alias. A separate
 outage and Vector restart. Generated-account authentication and actual scheduled
 rollover/deletion have additional isolated tests. Current source installs these
 through explicit runtime activation with quota-backed storage and boot guards.
+Current newly prepared search configurations permit dynamic fields for optional
+custom search transforms; earlier prepared configurations retain strict mappings
+and are not migrated. Dynamic field growth and conflicting types require
+operational monitoring and qualification.
 Certificate lifecycle, full auditing, sustained capacity, and power-loss tests
 remain release gates; the delivered login image predates runtime activation.
 

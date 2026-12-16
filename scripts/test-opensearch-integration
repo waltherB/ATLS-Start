@@ -47,6 +47,58 @@ if [[ $ready != true ]]; then
     exit 1
 fi
 
+podman exec -i "$container" curl --fail --silent --show-error -X PUT \
+    -H 'Content-Type: application/json' --data-binary @- \
+    http://127.0.0.1:9200/_ingest/pipeline/atls-log-enrichment-v1 \
+    < "$project_dir/components/opensearch/log-enrichment-pipeline.json" >/dev/null
+podman exec -i "$container" curl --fail --silent --show-error -X PUT \
+    -H 'Content-Type: application/json' --data-binary @- \
+    http://127.0.0.1:9200/_index_template/atls-logs \
+    < "$project_dir/components/opensearch/log-template.json" >/dev/null
+podman exec "$container" curl --fail --silent --show-error -X PUT \
+    -H 'Content-Type: application/json' \
+    -d '{"aliases":{"atls-logs-write":{"is_write_index":true}}}' \
+    http://127.0.0.1:9200/atls-logs-000001 >/dev/null
+TEST_CONTAINER="$container" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$project_dir" python3 -c '
+import json, os, subprocess
+from pathlib import Path
+from components.host import atls_setup
+atls_setup.SEARCH = Path(os.environ["PYTHONPATH"]) / "components/opensearch"
+def api(directory, method, resource):
+    return json.loads(subprocess.check_output([
+        "podman", "exec", os.environ["TEST_CONTAINER"], "curl", "--fail", "--silent",
+        "--show-error", "-X", method, "http://127.0.0.1:9200/" + resource,
+    ]))
+atls_setup.atls_search.api = api
+atls_setup.verify_search_processing_mapping()
+'
+podman exec "$container" curl --fail --silent --show-error -X POST \
+    -H 'Content-Type: application/json' \
+    -d '{"parse_status":"parsed","source_label":"edge","custom_number":42,"syslog":{"message":"%SYS-5-CONFIG_I: Changed"}}' \
+    'http://127.0.0.1:9200/atls-logs-write/_doc?refresh=true' >/dev/null
+podman exec "$container" curl --fail --silent --show-error -X POST \
+    -H 'Content-Type: application/json' \
+    -d '{"parse_status":"parsed","atls_skip_cisco":true,"syslog":{"message":"%SYS-5-CONFIG_I: Changed"}}' \
+    'http://127.0.0.1:9200/atls-logs-write/_doc?refresh=true' >/dev/null
+podman exec "$container" curl --fail --silent --show-error \
+    'http://127.0.0.1:9200/atls-logs-write/_search?size=10' |
+    jq -e '([.hits.hits[]._source | select(.source_label == "edge" and .custom_number == 42 and
+      .cisco.facility == "SYS" and .cisco.severity == "5" and .log_profile == "cisco")] | length) == 1 and
+      ([.hits.hits[]._source | select(.atls_skip_cisco == true and .cisco == null and
+      .log_profile == "other")] | length) == 1' >/dev/null
+podman exec "$container" curl --fail --silent --show-error -X POST \
+    -H 'Content-Type: application/json' -d '{"query":{"term":{"custom_number":42}}}' \
+    http://127.0.0.1:9200/atls-logs-write/_search |
+    jq -e '.hits.total.value == 1 and .hits.hits[0]._source.source_label == "edge"' >/dev/null
+podman exec "$container" curl --fail --silent --show-error -X POST \
+    -H 'Content-Type: application/json' -d '{}' \
+    http://127.0.0.1:9200/atls-logs-write/_rollover >/dev/null
+podman exec "$container" curl --fail --silent --show-error \
+    http://127.0.0.1:9200/atls-logs-000002/_mapping |
+    jq -e '.["atls-logs-000002"].mappings.dynamic == "true" and
+      .["atls-logs-000002"].mappings.properties.source_label.type == "keyword" and
+      .["atls-logs-000002"].mappings.properties.atls_skip_cisco.type == "boolean"' >/dev/null
+
 printf '<34>1 2003-10-11T22:14:15.003Z host.example su 123 ID47 - login failed\ninvalid:\xff\n' |
     podman run --rm -i --pull=never --network "container:$container" \
         --security-opt label=disable \

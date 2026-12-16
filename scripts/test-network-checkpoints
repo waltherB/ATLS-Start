@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+image="registry.redhat.io/rhel10/rhel-bootc@sha256:fb2022bcbbaab5b3568ec64f43e7340f849676dc284c00c722a21e3e420bfe34"
+command -v podman >/dev/null || { echo "Podman is required" >&2; exit 1; }
+[[ $(id -u) != 0 ]] || { echo "Run the network tests with rootless Podman" >&2; exit 1; }
+podman image exists "$image" || {
+    printf 'Pull the pinned RHEL test image first: podman pull %s\n' "$image" >&2
+    exit 1
+}
+
+container=""
+cleanup() {
+    status=$?
+    trap - EXIT
+    if [[ -n $container ]]; then
+        if [[ $status != 0 ]]; then
+            podman logs --tail 40 "$container" >&2 || true
+        fi
+        podman rm -f "$container" >/dev/null || status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+container=$(podman run -d --pull=never --network none --systemd always --cap-add NET_ADMIN \
+    --security-opt no-new-privileges --security-opt label=disable \
+    --volume "$project_dir/components:/project/components:ro" \
+    --volume "$project_dir/tests/host/network-checkpoints.sh:/tests/network-checkpoints.sh:ro" \
+    --volume "$project_dir/tests/host/network-ifconfig.py:/tests/network-ifconfig.py:ro" \
+    "$image" /usr/sbin/init)
+for attempt in {1..30}; do
+    if podman exec "$container" systemctl list-jobs >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+podman exec "$container" systemctl start NetworkManager
+podman exec --env PYTHONPATH=/project --env PYTHONDONTWRITEBYTECODE=1 "$container" \
+    /bin/bash /tests/network-checkpoints.sh

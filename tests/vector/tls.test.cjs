@@ -84,6 +84,7 @@ test("TLS listener preserves supported payloads and rejects invalid input", { ti
     await assert.rejects(send([], { servername: "wrong.example" }), {
         code: "ERR_TLS_CERT_ALTNAME_INVALID",
     });
+
     await assert.rejects(send([], { ca: readFileSync("/certs/untrusted.crt") }));
 
     await new Promise((resolve, reject) => {
@@ -126,3 +127,29 @@ test("TLS listener preserves supported payloads and rejects invalid input", { ti
         "Rejected connections or frames must not emit accepted/partial events");
     assert.equal(final.at(-1).original_payload_base64, marker.toString("base64"));
 });
+
+if (!octetCounting) {
+    test("additional IPv4 and IPv6 TLS listeners require client certificates and route independently",
+        { timeout: 30000 }, async () => {
+            const before = events().length;
+            const payload4 = Buffer.from("extra-tls-ipv4");
+            const payload6 = Buffer.from("extra-tls-ipv6");
+            const ipv4 = { host: "127.0.0.2", port: 16514 };
+            const ipv6 = { host: "::1", port: 16514 };
+            await assert.rejects(send([frame(Buffer.from("no-certificate"))], { ...ipv4, cert: undefined, key: undefined }));
+            await assert.rejects(send([frame(Buffer.from("untrusted-client"))], {
+                ...ipv6, cert: readFileSync("/certs/untrusted.crt"), key: readFileSync("/certs/untrusted.key"),
+            }));
+            await send([frame(payload4)], ipv4);
+            await send([frame(payload6)], ipv6);
+            const archive = await waitForEvents(before + 2);
+            const search = await waitForEvents(before + 2, "/output/search-events.jsonl");
+            const find = (list, payload) => list.find(event => event.original_payload_base64 === payload.toString("base64"));
+            assert.equal(find(search, payload4).source_label, "secure-branch");
+            assert.equal(find(search, payload4).site, "edge");
+            assert.equal(find(search, payload6).source_label, "default");
+            assert.equal(find(archive, payload4).site, undefined);
+            assert.equal(find(archive, payload4).source_label, undefined);
+            assert.equal(find(archive, payload6).transport, "syslog_tls");
+        });
+}

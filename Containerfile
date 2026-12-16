@@ -27,12 +27,14 @@ COPY .cache/images/dashboards-${ATLS_ARCH}.oci /usr/share/atls/images/dashboards
 COPY .cache/images/rustfs-${ATLS_ARCH}.oci /usr/share/atls/images/rustfs-${ATLS_ARCH}.oci
 RUN install -m 0755 /usr/share/atls/host/atls-enroll /usr/libexec/atls-enroll && \
     install -m 0755 /usr/share/atls/host/atls_network.py /usr/sbin/atls-network && \
+    install -m 0755 /usr/share/atls/host/atls_ifconfig.py /usr/libexec/atls-ifconfig && \
     install -m 0755 /usr/share/atls/host/atls_setup.py /usr/libexec/atls-setup && \
     install -m 0644 /usr/share/atls/host/atls_setup.py /usr/libexec/atls_setup.py && \
     install -m 0755 /usr/share/atls/host/atls_health.py /usr/libexec/atls-health && \
     install -m 0644 /usr/share/atls/host/atls_search.py /usr/libexec/atls_search.py && \
     install -m 0644 /usr/share/atls/host/atls_archive.py /usr/libexec/atls_archive.py && \
     install -m 0644 /usr/share/atls/host/atls_forensics.py /usr/libexec/atls_forensics.py && \
+    install -m 0644 /usr/share/atls/host/atls_listeners.py /usr/libexec/atls_listeners.py && \
     install -m 0644 /usr/share/atls/host/atls_platform.py /usr/libexec/atls_platform.py && \
     install -m 0644 /usr/share/atls/host/atls_dashboards.py /usr/libexec/atls_dashboards.py && \
     install -m 0755 /usr/share/atls/host/atls-load-cockpit /usr/libexec/atls-load-cockpit && \

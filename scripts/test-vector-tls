@@ -40,7 +40,8 @@ cleanup() {
         "$work/server.key" "$work/server.csr" "$work/server.crt" \
         "$work/client.key" "$work/client.csr" "$work/client.crt" \
         "$work/untrusted.key" "$work/untrusted.crt" "$work/openssl.log" \
-        "$work/vector.log" "$work/output/events.jsonl"
+        "$work/vector.log" "$work/extra-tls.yaml" "$work/extra-tls6.yaml" "$work/processing.yaml" \
+        "$work/output/events.jsonl" "$work/output/search-events.jsonl"
     rmdir -- "$work/output" "$work"
     exit "$status"
 }
@@ -60,7 +61,7 @@ make_certificates() {
             usage=clientAuth
         fi
         openssl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=$name" \
-            -addext subjectAltName=DNS:localhost -addext "extendedKeyUsage=$usage" \
+            -addext subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2,IP:::1 -addext "extendedKeyUsage=$usage" \
             -keyout "$work/$name.key" -out "$work/$name.csr" || return
         openssl x509 -req -sha256 -days 1 -in "$work/$name.csr" \
             -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
@@ -76,12 +77,44 @@ if ! make_certificates >"$work/openssl.log" 2>&1; then
 fi
 cp "$work/ca.crt" "$work/syslog-ca.crt"
 
+TEST_WORK="$work" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$project_dir" python3 -c '
+import os
+from pathlib import Path
+from components.host import atls_listeners, atls_setup
+directory = Path(os.environ["TEST_WORK"])
+specs = atls_listeners.listeners([
+    {"name": "secure", "interface": "lo", "family": 4, "protocol": "tls", "port": 16514, "trusted_cidr": "127.0.0.0/8"},
+    {"name": "secure6", "interface": "lo", "family": 6, "protocol": "tls", "port": 16514, "trusted_cidr": "::1/128"},
+])
+bindings = [{"name": "secure", "address": "127.0.0.2"}, {"name": "secure6", "address": "::1"}]
+atls_setup.verify_additional_tls_certificate(directory / "server.crt", specs, bindings)
+try:
+    atls_setup.verify_additional_tls_certificate(directory / "server.crt", specs, [{"name": "secure", "address": "127.0.0.3"}])
+except atls_setup.SetupError:
+    pass
+else:
+    raise SystemExit("Missing IP SAN was not rejected")
+files = atls_listeners.render(specs, bindings, Path(os.environ["PYTHONPATH"]) / "components/vector")
+for name, text in files.items():
+    output = directory / ("extra-tls6.yaml" if "secure6" in name else "extra-tls.yaml")
+    output.write_text(text)
+    output.chmod(0o644)
+settings = {"inputs": {name: {"label": "default", "cisco": True, "vrl": ""}
+                       for name in ("syslog_tcp", "syslog_udp", "syslog_tls")},
+            "listeners": {"secure": {"label": "secure-branch", "cisco": True, "vrl": ".site = \"edge\""}}}
+output = directory / "processing.yaml"
+output.write_text(atls_setup.search_processing_yaml(settings))
+output.chmod(0o644)
+'
+
 for framing in character_delimited octet_counting; do
     configs=(--config /component/envelope.yaml --config /tests/tls-output.yaml)
     if [[ $framing == octet_counting ]]; then
         configs+=(--config /tests/octet-framing.yaml)
     else
-        configs+=(--config /component/syslog-tls.yaml)
+        configs+=(--config /component/syslog-tls.yaml --config /run/atls/tls/extra-tls.yaml \
+            --config /run/atls/tls/extra-tls6.yaml --config /run/atls/tls/processing.yaml \
+            --config /tests/network-processing.yaml)
     fi
     container=$(podman run -d --pull=never --network none --memory 256m \
         --security-opt label=disable \
@@ -110,5 +143,8 @@ for framing in character_delimited octet_counting; do
     podman rm "$container" >/dev/null
     container=""
     rm -- "$work/output/events.jsonl"
+    if [[ $framing == character_delimited ]]; then
+        rm -- "$work/output/search-events.jsonl"
+    fi
 done
 echo "TLS framing, payload, certificate rejection, and size-limit tests passed"

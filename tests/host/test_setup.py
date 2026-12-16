@@ -41,6 +41,35 @@ def request(**changes: object) -> dict[str, object]:
 
 
 class SetupTests(unittest.TestCase):
+    def test_network_inventory_lists_ipv4_ipv6_and_down_interfaces(self) -> None:
+        interfaces = [
+            {"ifname": "lo", "flags": ["LOOPBACK", "UP"], "addr_info": []},
+            {"ifname": "ens192", "flags": ["UP"], "addr_info": [
+                {"family": "inet", "local": "192.0.2.10", "prefixlen": 24, "scope": "global"},
+                {"family": "inet6", "local": "2001:db8::1", "prefixlen": 64, "scope": "global"},
+                {"family": "inet6", "local": "fe80::1", "prefixlen": 64, "scope": "link"},
+            ]},
+            {"ifname": "ens224", "flags": [], "addr_info": []},
+        ]
+        with mock.patch.object(setup, "run_json", return_value=interfaces) as query:
+            self.assertEqual(setup.network_inventory(), [
+                {"name": "ens192", "up": True, "addresses": [
+                    {"address": "192.0.2.10/24", "family": 4, "scope": "global", "ready": True},
+                    {"address": "2001:db8::1/64", "family": 6, "scope": "global", "ready": True},
+                    {"address": "fe80::1/64", "family": 6, "scope": "link", "ready": True},
+                ]},
+                {"name": "ens224", "up": False, "addresses": []},
+            ])
+            query.assert_called_once_with(["/usr/sbin/ip", "-json", "address", "show"])
+
+    def test_network_inventory_rejects_inconsistent_address_metadata(self) -> None:
+        interfaces = [{"ifname": "ens192", "flags": ["UP"], "addr_info": [
+            {"family": "inet", "local": "2001:db8::1", "prefixlen": 24, "scope": "global"},
+        ]}]
+        with mock.patch.object(setup, "run_json", return_value=interfaces):
+            with self.assertRaises((ValueError, setup.SetupError)):
+                setup.network_inventory()
+
     def test_archive_preview_accounts_for_filesystem_overhead_and_preserves_headroom(self) -> None:
         config = setup.configuration(request())
         pools = setup.budgets(config)

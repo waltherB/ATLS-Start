@@ -6,9 +6,9 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { test } = require("node:test");
 const { events, waitForEvents } = require("./events.cjs");
 
-function sendTcp(chunks) {
+function sendTcp(chunks, port = 514, host = "127.0.0.1") {
     return new Promise((resolve, reject) => {
-        const socket = net.connect(514, "127.0.0.1");
+        const socket = net.connect(port, host);
         socket.setTimeout(8000, () => socket.destroy(new Error("TCP exchange timed out")));
         socket.on("error", reject);
         socket.on("close", resolve);
@@ -23,15 +23,16 @@ function sendTcp(chunks) {
     });
 }
 
-function sendUdp(payload) {
+function sendUdp(payload, port = 514, host = "127.0.0.1", family = "udp4") {
     return new Promise((resolve, reject) => {
-        const socket = dgram.createSocket("udp4");
+        const socket = dgram.createSocket(family);
         socket.on("error", reject);
-        socket.send(payload, 514, "127.0.0.1", error => {
+        socket.send(payload, port, host, error => {
             socket.close();
             if (error) reject(error);
             else resolve();
         });
+
     });
 }
 
@@ -110,4 +111,32 @@ test("TCP and UDP share port 514 with correct framing and transport identity", {
     assert.match(metrics, /vector_buffer_max_size_bytes\{[^}]*component_id="search"/);
     const errors = metrics.split("\n").filter(line => /component_(errors|discarded)_events_total|component_errors_total/.test(line));
     assert.ok(errors.some(line => /component_id="syslog_tcp"/.test(line)), errors.join("\n"));
+});
+
+test("additional IPv4 TCP and IPv6 UDP listeners accept events", { timeout: 30000 }, async () => {
+    const before = events().length;
+    const tcp = Buffer.from("extra-ipv4-tcp");
+    const udp = Buffer.from("extra-ipv6-udp");
+    await sendTcp([counted(tcp)], 15514, "127.0.0.2");
+    await sendUdp(udp, 15514, "::1", "udp6");
+    const result = await waitForEvents(before + 2);
+    for (const [payload, transport] of [[tcp, "syslog_tcp"], [udp, "syslog_udp"]])
+        assert.ok(result.some(event => event.original_payload_base64 === payload.toString("base64") &&
+            event.transport === transport));
+    const search = await waitForEvents(before + 2, "/output/search-events.jsonl");
+    const extraTcp = search.find(event => event.original_payload_base64 === tcp.toString("base64"));
+    const extraUdp = search.find(event => event.original_payload_base64 === udp.toString("base64"));
+    assert.equal(extraTcp.source_label, "second");
+    assert.equal(extraTcp.independent, true);
+    assert.equal(extraTcp.atls_skip_cisco, true);
+    assert.equal(extraUdp.source_label, "transport");
+    assert.equal(extraUdp.independent, undefined);
+    const mainTcp = search.find(event => event.transport === "syslog_tcp" &&
+        event.original_payload_base64 !== tcp.toString("base64"));
+    assert.equal(mainTcp.source_label, "transport");
+    assert.equal(mainTcp.independent, undefined);
+    const archived = result.find(event => event.original_payload_base64 === tcp.toString("base64"));
+    assert.equal(archived.source_label, undefined);
+    assert.equal(archived.independent, undefined);
+    assert.equal(archived.atls_listener, undefined);
 });

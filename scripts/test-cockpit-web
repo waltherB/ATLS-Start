@@ -31,7 +31,12 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$work/cockpit/ws-certs.d"
 cp "$project_dir/components/host/"{cockpit.conf,ssh_config} "$work/cockpit/"
-cp /usr/lib/os-release "$work/cockpit/os-release"
+if [[ -f /usr/lib/os-release ]]; then
+    cp /usr/lib/os-release "$work/cockpit/os-release"
+else
+    podman run --rm --pull=never --network none --entrypoint /bin/cat \
+        "$image" /usr/lib/os-release > "$work/cockpit/os-release"
+fi
 touch "$work/cockpit/ssh_known_hosts"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost \

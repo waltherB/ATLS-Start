@@ -19,6 +19,50 @@ def samples(percent=0, errors=0, unparsed=0):
 
 
 class HealthTests(unittest.TestCase):
+    def test_management_address_loss_and_recovery(self):
+        interface = {"name": "ens3", "up": True, "addresses": [
+            {"address": "192.0.2.11/24", "family": 4, "scope": "global", "ready": True}]}
+        with tempfile.TemporaryDirectory() as work, \
+             mock.patch.object(health.setup, "ETC", Path(work)), \
+             mock.patch.object(health.setup, "MANAGEMENT_ZONE", Path(work) / "public.xml"), \
+             mock.patch.object(health.atls_dashboards, "management_endpoint", return_value=("192.0.2.10", "192.0.2.0/24")), \
+             mock.patch.object(health.setup, "network_inventory", return_value=[interface]):
+            (Path(work) / "console-enrolled").touch()
+            health.setup.MANAGEMENT_ZONE.write_text("zone")
+            first = health.Collector({}, 1)
+            first.check("management", first.check_management)
+            self.assertEqual(first.current["management.address"]["severity"], "critical")
+            state = first.finish()
+            interface["addresses"][0]["address"] = "192.0.2.10/24"
+            second = health.Collector(state, 2)
+            second.check("management", second.check_management)
+            self.assertIsNotNone(second.finish()["incidents"][0]["recovered_at"])
+
+    def test_management_check_failure_preserves_existing_alert(self):
+        previous = {"incidents": [{"id": "management.address", "severity": "critical",
+                                   "title": "Missing address", "detail": "Missing", "action": "Inspect",
+                                   "first_seen": 1, "last_seen": 1, "recovered_at": None}]}
+        collector = health.Collector(previous, 2)
+        with tempfile.TemporaryDirectory() as work, \
+             mock.patch.object(health.setup, "ETC", Path(work)), \
+             mock.patch.object(health.setup, "MANAGEMENT_ZONE", Path(work) / "missing"):
+            (Path(work) / "console-enrolled").touch()
+            collector.check("management", collector.check_management)
+        state = collector.finish()
+        self.assertEqual({incident["id"] for incident in state["incidents"] if incident["recovered_at"] is None},
+                         {"management.address", "management.unavailable"})
+
+    def test_ingest_health_recognizes_ipv6_listener(self):
+        collector = health.Collector({}, 10)
+        with (mock.patch.object(collector, "service", return_value="active"),
+              mock.patch.object(health.setup, "listener_endpoints", return_value=[("2001:db8::1", 6514, "tcp")]),
+              mock.patch.object(health.setup, "command", side_effect=["[2001:db8::1]:6514", "invocation"]),
+              mock.patch.object(health.setup, "archive_service_record", return_value=None),
+              mock.patch.object(health, "metrics", return_value=[]),
+              mock.patch.object(collector, "check_vector_metrics")):
+            collector.check_ingest({}, {"files": {"vector/health-metrics.yaml": "hash"}})
+            self.assertNotIn("ingest.listener.tcp.6514", collector.current)
+
     def test_prometheus_samples_are_read_and_sized(self):
         body = b'''# HELP vector_component_sent_events_total Events
 vector_component_sent_events_total{component_id="syslog_tcp"} 4 1796826118779

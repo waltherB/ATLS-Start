@@ -103,7 +103,7 @@ if (process.env.PHASE === "lifecycle") {
             await expectStatus("admin", "GET", "/atls-logs-000001", 200);
         });
 } else if (process.env.PHASE === "setup") {
-    test("admin provisions strict mappings and write alias", { timeout: 30000 }, async () => {
+    test("admin provisions mappings and write alias", { timeout: 30000 }, async () => {
         const template = JSON.parse(readFileSync(
             preparedSearch ? "/certs/bundle/log-template.json" : "/component/log-template.json", "utf8"));
         if (preparedSearch) {

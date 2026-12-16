@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from components.host import atls_setup as setup
+from components.host import atls_listeners, atls_setup as setup
 
 
 def configuration() -> setup.Configuration:
@@ -17,6 +18,14 @@ def configuration() -> setup.Configuration:
 
 
 class RuntimeTests(unittest.TestCase):
+    def processing_request(self, directory: Path, settings: object) -> dict[str, object]:
+        record = json.loads((directory / "runtime.json").read_text())
+        current = setup.search_processing(record.get("search_processing", {
+            "labels": {"syslog_tcp": "", "syslog_udp": "", "syslog_tls": ""}, "cisco": True, "vrl": ""}))
+        listeners, _ = setup.additional_listener_state(record)
+        return {"confirmation": "CONFIGURE SEARCH PROCESSING", "settings": settings,
+                "revision": setup.search_processing_revision(current, listeners)}
+
     def fixture(self, stack: contextlib.ExitStack) -> tuple[Path, mock.Mock]:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         original_open = os.open
@@ -37,6 +46,399 @@ class RuntimeTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(setup, "appliance", return_value=True))
         command = stack.enter_context(mock.patch.object(setup, "command", return_value=""))
         return directory, command
+
+    def test_search_processing_rejects_bad_settings(self) -> None:
+        settings = {"labels": {"syslog_tcp": "edge", "syslog_udp": "", "syslog_tls": ""},
+                    "cisco": True, "vrl": ""}
+        converted = setup.search_processing(settings)
+        self.assertEqual(converted["inputs"], {
+            "syslog_tcp": {"label": "edge", "cisco": True, "vrl": ""},
+            "syslog_udp": {"label": "", "cisco": True, "vrl": ""},
+            "syslog_tls": {"label": "", "cisco": True, "vrl": ""},
+        })
+        self.assertEqual(converted["listeners"], {})
+        self.assertEqual(setup.search_processing(converted), converted)
+        for update in ({"labels": {"syslog_tcp": "edge"}},
+                       {"cisco": "yes"}, {"vrl": "a" * 16385},
+                       {"labels": {"syslog_tcp": "bad\nlabel", "syslog_udp": "", "syslog_tls": ""}}):
+            with self.subTest(update=update), self.assertRaises(setup.SetupError):
+                setup.search_processing({**settings, **update})
+        with self.assertRaisesRegex(setup.SetupError, "each syslog transport"):
+            setup.search_processing({"inputs": {"syslog_tcp": {"label": "", "cisco": True, "vrl": ""}}})
+
+    def test_network_checkpoint_blocks_listener_changes_and_activation(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command = self.fixture(stack)
+            pending = directory / "interface-change.json"
+            pending.write_text("{}")
+            stack.enter_context(mock.patch.object(setup, "NETWORK_INTERFACE_JOURNAL", pending))
+            with self.assertRaisesRegex(setup.SetupError, "pending interface change"):
+                setup.activate_runtime({"confirmation": "ACTIVATE LOGGING"})
+            with self.assertRaisesRegex(setup.SetupError, "pending interface change"):
+                setup.configure_additional_listeners({"confirmation": "CONFIGURE LISTENERS",
+                                                      "listeners": [], "revision": "reviewed"})
+            with self.assertRaisesRegex(setup.SetupError, "pending interface change"):
+                setup.configure_syslog_tls({"confirmation": "CONFIGURE TLS SYSLOG", "address": "192.0.2.10",
+                                            "trusted_cidr": "192.0.2.0/24", "certificate": "cert",
+                                            "key": "key", "client_ca": "ca"})
+            command.assert_not_called()
+
+    def test_management_recovery_blocks_dependent_configuration(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command = self.fixture(stack)
+            journal = directory / "network-change.json"
+            journal.write_text("{}")
+            stack.enter_context(mock.patch.object(setup, "NETWORK_CHANGE_JOURNAL", journal))
+            actions = (
+                lambda: setup.activate_runtime({"confirmation": "ACTIVATE LOGGING"}),
+                lambda: setup.configure_additional_listeners({"confirmation": "CONFIGURE LISTENERS",
+                                                               "listeners": [], "revision": "reviewed"}),
+                lambda: setup.configure_syslog_tls({"confirmation": "CONFIGURE TLS SYSLOG", "address": "192.0.2.10",
+                                                    "trusted_cidr": "192.0.2.0/24", "certificate": "cert",
+                                                    "key": "key", "client_ca": "ca"}),
+                lambda: setup.install_dashboards({"confirmation": "INSTALL PUBLIC DASHBOARDS",
+                                                  "address": "192.0.2.10", "trusted_cidr": "192.0.2.0/24",
+                                                  "public_hostname": "logs.example.org"}),
+                lambda: setup.replace_certificate({"service": "cockpit", "certificate": "cert",
+                                                    "private_key": "key"}),
+                lambda: setup.renew_certificate({"service": "cockpit"}),
+                setup.renew_certificates,
+            )
+            for action in actions:
+                with self.subTest(action=action), self.assertRaisesRegex(setup.SetupError, "atls-network --rollback"):
+                    action()
+            self.assertTrue(journal.exists())
+            command.assert_not_called()
+
+    def processing_fixture(self, stack: contextlib.ExitStack) -> tuple[Path, mock.Mock, mock.Mock]:
+        directory, command = self.fixture(stack)
+        vector = directory / "etc/vector"
+        vector.mkdir(parents=True)
+        files = {
+            "vector/search-sink.yaml": (Path(__file__).parents[2] / "components/vector/search-sink.yaml").read_text(),
+            "vector/envelope.yaml": "transforms: {}\n",
+            "vector/syslog-tcp.yaml": "sources: {}\n",
+        }
+        for name, text in files.items():
+            (directory / "etc" / name).write_text(text)
+        setup.save_runtime({"schema_version": 1, "phase": "ready", "configuration": configuration(),
+                            "files": {name: "old" for name in files}})
+        stack.enter_context(mock.patch.object(setup, "runtime_configuration", return_value=configuration()))
+        stack.enter_context(mock.patch.object(setup, "listener_endpoints", return_value=[("192.0.2.10", 514, "tcp")]))
+        stack.enter_context(mock.patch.object(setup, "usage_percent", return_value={"search": 10}))
+        stack.enter_context(mock.patch.object(setup, "verify_search_processing_mapping"))
+        stack.enter_context(mock.patch.object(setup, "wait_vector"))
+        stack.enter_context(mock.patch.object(setup, "firewall_query", return_value=False))
+        stack.enter_context(mock.patch.object(setup, "search_processing_status", return_value={"phase": "ready"}))
+        original_temporary_directory = tempfile.TemporaryDirectory
+        stack.enter_context(mock.patch.object(
+            setup.tempfile, "TemporaryDirectory",
+            side_effect=lambda **kwargs: original_temporary_directory(dir=directory)))
+        ingress = stack.enter_context(mock.patch.object(setup, "ingress"))
+        return directory, command, ingress
+
+    def test_additional_listeners_validate_and_resolve_dual_stack(self) -> None:
+        specifications = atls_listeners.listeners([
+            {"name": "edge", "interface": "ens224", "family": 6, "protocol": "tcp",
+             "port": 5514, "trusted_cidr": "2001:db8:1::/48"},
+        ])
+        interfaces = [{"name": "ens224", "up": True, "addresses": [
+            {"address": "2001:db8::1/64", "family": 6, "scope": "global", "ready": True},
+            {"address": "2001:db8::2/64", "family": 6, "scope": "global", "ready": False},
+            {"address": "fe80::1/64", "family": 6, "scope": "link", "ready": True},
+        ]}]
+        resolved = atls_listeners.resolve(specifications, interfaces)
+        self.assertEqual(resolved, [{"name": "edge", "address": "2001:db8::1"}])
+        assets = Path(__file__).parents[2] / "components/vector"
+        text = next(iter(atls_listeners.render(specifications, resolved, assets).values()))
+        self.assertIn('address: "[2001:db8::1]:5514"', text)
+        self.assertIn('.atls_transport = "syslog_tcp"', text)
+        with self.assertRaisesRegex(ValueError, "match"):
+            atls_listeners.listeners([{**specifications[0], "trusted_cidr": "192.0.2.0/24"}])
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            atls_listeners.listeners([{**specifications[0], "port": 9090}])
+
+    def test_additional_listener_binding_limit(self) -> None:
+        specifications = atls_listeners.listeners([
+            {"name": name, "interface": "ens224", "family": 4, "protocol": "tcp",
+             "port": 5514 + index, "trusted_cidr": "192.0.2.0/24"}
+            for index, name in enumerate(("first", "second", "third"))
+        ])
+        addresses = [{"address": f"192.0.2.{index}/24", "family": 4, "scope": "global", "ready": True}
+                     for index in range(1, 12)]
+        interfaces = [{"name": "ens224", "up": True, "addresses": addresses}]
+        interfaces[0]["addresses"] = [
+            {"address": f"192.0.2.{index}/24", "family": 4, "scope": "global", "ready": True}
+            for index in range(1, 17)
+        ]
+        self.assertEqual(len(atls_listeners.resolve(specifications[:2], interfaces)), 32)
+        interfaces[0]["addresses"] = addresses
+        with self.assertRaisesRegex(ValueError, "more than 32"):
+            atls_listeners.resolve(specifications, interfaces)
+
+    def test_additional_tls_requires_shared_credentials_and_matching_ip_sans(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command, ingress = self.processing_fixture(stack)
+            stack.enter_context(mock.patch.object(setup, "VECTOR_ASSETS", Path(__file__).parents[2] / "components/vector"))
+            spec = {"name": "edge", "interface": "ens224", "family": 6, "protocol": "tls",
+                    "port": 6514, "trusted_cidr": "2001:db8::/32"}
+            listeners = atls_listeners.listeners([spec])
+            bindings = [{"name": "edge", "address": "2001:db8::10"}]
+            record = setup.runtime_record()
+            with self.assertRaisesRegex(setup.SetupError, "credentials first"):
+                setup.apply_additional_listeners(record, configuration(), listeners, bindings, paused=False)
+            stack.enter_context(mock.patch.object(setup, "syslog_tls_record", return_value={
+                "phase": "ready", "address": "192.0.2.10", "trusted_cidr": "192.0.2.0/24"}))
+            names = stack.enter_context(mock.patch.object(setup, "certificate_names", return_value=(set(), set())))
+            with self.assertRaisesRegex(setup.SetupError, "does not cover.*2001:db8::10"):
+                setup.apply_additional_listeners(record, configuration(), listeners, bindings, paused=False)
+            command.assert_not_called()
+            ingress.assert_not_called()
+            names.return_value = (set(), {"2001:0db8:0:0:0:0:0:10"})
+            candidate = {**record, "additional_listeners": {"listeners": listeners, "bindings": bindings}}
+            self.assertEqual(setup.additional_endpoints(candidate), [("2001:db8::10", 6514, "tcp")])
+            self.assertIn('protocol="tcp"', setup.additional_firewall_rules(candidate)[0])
+            rendered = next(iter(atls_listeners.render(listeners, bindings, setup.VECTOR_ASSETS).values()))
+            self.assertIn('address: "[2001:db8::10]:6514"', rendered)
+            self.assertIn('verify_certificate: true', rendered)
+            self.assertIn('%atls_listener = "edge"', rendered)
+
+    def test_tls_and_plaintext_cannot_share_the_same_tcp_socket(self) -> None:
+        with contextlib.ExitStack() as stack:
+            _, command, ingress = self.processing_fixture(stack)
+            stack.enter_context(mock.patch.object(setup, "syslog_tls_record", return_value={
+                "phase": "ready", "address": "192.0.2.10", "trusted_cidr": "192.0.2.0/24"}))
+            stack.enter_context(mock.patch.object(setup, "verify_additional_tls_certificate"))
+            listeners = atls_listeners.listeners([
+                {"name": name, "interface": "ens224", "family": 4, "protocol": protocol,
+                 "port": 5514, "trusted_cidr": "192.0.2.0/24"}
+                for name, protocol in (("plain", "tcp"), ("secure", "tls"))
+            ])
+            bindings = [{"name": item["name"], "address": "192.0.2.20"} for item in listeners]
+            with self.assertRaisesRegex(setup.SetupError, "same address"):
+                setup.apply_additional_listeners(setup.runtime_record(), configuration(), listeners, bindings, paused=False)
+            command.assert_not_called()
+            ingress.assert_not_called()
+
+    def test_tls_address_change_without_certificate_coverage_stops_ingest(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command, ingress = self.processing_fixture(stack)
+            stack.enter_context(mock.patch.object(setup, "VECTOR_ASSETS", Path(__file__).parents[2] / "components/vector"))
+            stack.enter_context(mock.patch.object(setup, "syslog_tls_record", return_value={
+                "phase": "ready", "address": "192.0.2.10", "trusted_cidr": "192.0.2.0/24"}))
+            stack.enter_context(mock.patch.object(setup, "certificate_names", return_value=(set(), {"192.0.2.20"})))
+            stack.enter_context(mock.patch.object(setup, "additional_listeners_status", return_value={"phase": "ready"}))
+            stack.enter_context(mock.patch.object(setup, "runtime_status", return_value={}))
+            stack.enter_context(mock.patch.object(setup, "inventory", return_value={"ingest_addresses": ["192.0.2.10"]}))
+            network = stack.enter_context(mock.patch.object(setup, "network_inventory"))
+            network.return_value = [{"name": "ens224", "up": True, "addresses": [
+                {"address": "192.0.2.20/24", "family": 4, "scope": "global", "ready": True}]}]
+            spec = {"name": "edge", "interface": "ens224", "family": 4, "protocol": "tls",
+                    "port": 6514, "trusted_cidr": "198.51.100.0/24"}
+            setup.configure_additional_listeners({"confirmation": "CONFIGURE LISTENERS",
+                                                 "revision": setup.additional_listeners_revision([]),
+                                                 "listeners": [spec]})
+            network.return_value[0]["addresses"][0]["address"] = "192.0.2.21/24"
+            command.reset_mock()
+            ingress.reset_mock()
+            with self.assertRaisesRegex(setup.SetupError, "does not cover.*192.0.2.21"):
+                setup.guard_runtime()
+            self.assertEqual(json.loads((directory / "runtime.json").read_text())["phase"], "failed")
+            command.assert_called_with(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+            ingress.assert_called_with(configuration(), False)
+
+    def test_additional_listener_tracks_changed_interface_address(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, _, ingress = self.processing_fixture(stack)
+            stack.enter_context(mock.patch.object(setup, "VECTOR_ASSETS", Path(__file__).parents[2] / "components/vector"))
+            stack.enter_context(mock.patch.object(setup, "additional_listeners_status", return_value={"phase": "ready"}))
+            stack.enter_context(mock.patch.object(setup, "runtime_status", return_value={}))
+            stack.enter_context(mock.patch.object(setup, "inventory", return_value={"ingest_addresses": ["192.0.2.10"]}))
+            spec = {"name": "edge", "interface": "ens224", "family": 4, "protocol": "tcp",
+                    "port": 5514, "trusted_cidr": "198.51.100.0/24"}
+            def inventory(address):
+                return [{"name": "ens224", "up": True, "addresses": [
+                    {"address": f"{address}/24", "family": 4, "scope": "global", "ready": True}]}]
+            network = stack.enter_context(mock.patch.object(setup, "network_inventory",
+                                                            return_value=inventory("192.0.2.20")))
+            setup.configure_additional_listeners({"confirmation": "CONFIGURE LISTENERS",
+                                                 "revision": setup.additional_listeners_revision([]),
+                                                 "listeners": [spec]})
+            state = json.loads((directory / "runtime.json").read_text())
+            old = next(name for name in state["files"] if name.startswith("vector/extra-"))
+            self.assertIn("192.0.2.20:5514", (directory / "etc" / old).read_text())
+            network.return_value = inventory("192.0.2.21")
+            setup.guard_runtime()
+            state = json.loads((directory / "runtime.json").read_text())
+            new = next(name for name in state["files"] if name.startswith("vector/extra-"))
+            self.assertNotEqual(old, new)
+            self.assertFalse((directory / "etc" / old).exists())
+            self.assertIn("192.0.2.21:5514", (directory / "etc" / new).read_text())
+            self.assertEqual(state["additional_listeners"]["bindings"], [{"name": "edge", "address": "192.0.2.21"}])
+            self.assertIn(mock.call(configuration(), False, permanent=True), ingress.call_args_list)
+
+    def test_listener_changes_reject_stale_revision_and_unowned_firewall_rule(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command, ingress = self.processing_fixture(stack)
+            stack.enter_context(mock.patch.object(setup, "network_inventory", return_value=[
+                {"name": "ens224", "up": True, "addresses": [
+                    {"address": "192.0.2.20/24", "family": 4, "scope": "global", "ready": True}]}]))
+            spec = {"name": "edge", "interface": "ens224", "family": 4, "protocol": "tcp",
+                    "port": 5514, "trusted_cidr": "198.51.100.0/24"}
+            request = {"confirmation": "CONFIGURE LISTENERS", "listeners": [spec], "revision": "stale"}
+            original = (directory / "runtime.json").read_text()
+            with self.assertRaisesRegex(setup.SetupError, "changed since the last refresh"):
+                setup.configure_additional_listeners(request)
+            request["revision"] = setup.additional_listeners_revision([])
+            setup.firewall_query.return_value = True
+            with self.assertRaisesRegex(setup.SetupError, "firewall rule already exists"):
+                setup.configure_additional_listeners(request)
+            self.assertEqual((directory / "runtime.json").read_text(), original)
+            command.assert_not_called()
+            ingress.assert_not_called()
+
+    def test_listener_processing_upgrades_sources_and_prevents_stale_or_orphaned_overrides(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command, ingress = self.processing_fixture(stack)
+            stack.enter_context(mock.patch.object(setup, "VECTOR_ASSETS", Path(__file__).parents[2] / "components/vector"))
+            stack.enter_context(mock.patch.object(setup, "additional_listeners_status", return_value={"phase": "ready"}))
+            stack.enter_context(mock.patch.object(setup, "network_inventory", return_value=[
+                {"name": "ens224", "up": True, "addresses": [
+                    {"address": "192.0.2.20/24", "family": 4, "scope": "global", "ready": True}]}]))
+            spec = {"name": "edge", "interface": "ens224", "family": 4, "protocol": "tcp",
+                    "port": 5514, "trusted_cidr": "198.51.100.0/24"}
+            setup.configure_additional_listeners({"confirmation": "CONFIGURE LISTENERS",
+                                                 "revision": setup.additional_listeners_revision([]),
+                                                 "listeners": [spec]})
+            state = json.loads((directory / "runtime.json").read_text())
+            source = next(name for name in state["files"] if name.startswith("vector/extra-"))
+            path = directory / "etc" / source
+            old = path.read_text().replace('; %atls_listener = "edge"', "")
+            path.write_text(old)
+            state["files"][source] = hashlib.sha256(old.encode()).hexdigest()
+            setup.save_runtime(state)
+            settings = {
+                "inputs": {name: {"label": "", "cisco": True, "vrl": ""}
+                           for name in ("syslog_tcp", "syslog_udp", "syslog_tls")},
+                "listeners": {"edge": {"label": "branch", "cisco": False, "vrl": ".site = \"east\""}},
+            }
+            request = self.processing_request(directory, settings)
+            setup.configure_search_processing(request)
+            self.assertIn('%atls_listener = "edge"', path.read_text())
+            saved = json.loads((directory / "runtime.json").read_text())
+            self.assertEqual(saved["files"][source], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertEqual(saved["search_processing"]["listeners"], settings["listeners"])
+            command.reset_mock()
+            ingress.reset_mock()
+            with self.assertRaisesRegex(setup.SetupError, "changed since the last refresh"):
+                setup.configure_search_processing(request)
+            with self.assertRaisesRegex(setup.SetupError, "override before removing"):
+                setup.configure_additional_listeners({"confirmation": "CONFIGURE LISTENERS",
+                                                     "revision": setup.additional_listeners_revision([spec]),
+                                                     "listeners": []})
+            command.assert_not_called()
+            ingress.assert_not_called()
+            settings["listeners"] = {"unknown": settings["listeners"]["edge"]}
+            with self.assertRaisesRegex(setup.SetupError, "unknown additional listener"):
+                setup.configure_search_processing(self.processing_request(directory, settings))
+            settings["listeners"] = {}
+            setup.configure_search_processing(self.processing_request(directory, settings))
+            setup.configure_additional_listeners({"confirmation": "CONFIGURE LISTENERS",
+                                                 "revision": setup.additional_listeners_revision([spec]),
+                                                 "listeners": []})
+            self.assertFalse(path.exists())
+
+    def test_search_processing_requires_new_compatible_live_mappings(self) -> None:
+        assets = Path(__file__).parents[2] / "components/opensearch"
+        template = json.loads((assets / "log-template.json").read_text())
+        pipeline = json.loads((assets / "log-enrichment-pipeline.json").read_text())
+        mappings = template["template"]["mappings"]
+        responses = {
+            "_alias/atls-logs-write": {
+                "atls-logs-000001": {"aliases": {"atls-logs-write": {"is_write_index": True}}}},
+            "atls-logs-000001/_mapping": {"atls-logs-000001": {"mappings": mappings}},
+            "atls-logs-000001/_settings?flat_settings=true": {
+                "atls-logs-000001": {"settings": {"index.default_pipeline": "atls-log-enrichment-v1"}}},
+            "_index_template/atls-logs": {"index_templates": [{"index_template": template}]},
+            "_ingest/pipeline/atls-log-enrichment-v1": {"atls-log-enrichment-v1": pipeline},
+        }
+        with (mock.patch.object(setup, "SEARCH", assets),
+              mock.patch.object(setup.atls_search, "api", side_effect=lambda _, method, path: responses[path])):
+            setup.verify_search_processing_mapping()
+            mappings["dynamic"] = "strict"
+            with self.assertRaisesRegex(setup.SetupError, "new installation"):
+                setup.verify_search_processing_mapping()
+
+    def test_search_processing_validates_before_restarting_and_preserves_archive(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command, ingress = self.processing_fixture(stack)
+            settings = {"labels": {"syslog_tcp": "edge", "syslog_udp": "", "syslog_tls": ""},
+                        "cisco": True, "vrl": ""}
+            self.assertEqual(setup.configure_search_processing(self.processing_request(directory, settings)),
+                             {"phase": "ready"})
+            calls = command.call_args_list
+            self.assertIn("validate", calls[0].args[0])
+            self.assertEqual(calls[1].args[0], ["/usr/bin/systemctl", "stop", "atls-vector.service"])
+            self.assertEqual(calls[2].args[0], ["/usr/bin/systemctl", "start", "atls-vector.service"])
+            self.assertEqual(ingress.call_args_list, [
+                mock.call(configuration(), False), mock.call(configuration(), False, permanent=True),
+                mock.call(configuration(), True, permanent=True), mock.call(configuration(), True),
+            ])
+            record = json.loads((directory / "runtime.json").read_text())
+            self.assertEqual(record["phase"], "ready")
+            self.assertEqual(record["search_processing"], setup.search_processing(settings))
+            self.assertIn("vector/search-processing.yaml", record["files"])
+            sink = (directory / "etc/vector/search-sink.yaml").read_text()
+            self.assertIn("- search_custom_failed", sink)
+            self.assertNotIn("- raw_envelope", sink)
+
+    def test_search_processing_fails_closed_after_service_failure(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command, ingress = self.processing_fixture(stack)
+            def execute(args, **kwargs):
+                if args == ["/usr/bin/systemctl", "start", "atls-vector.service"]:
+                    raise setup.SetupError("Vector start failed")
+                return ""
+            command.side_effect = execute
+            with self.assertRaisesRegex(setup.SetupError, "Vector start failed"):
+                setup.configure_search_processing(self.processing_request(directory, {
+                    "labels": {"syslog_tcp": "", "syslog_udp": "", "syslog_tls": ""},
+                    "cisco": False, "vrl": ""}))
+            record = json.loads((directory / "runtime.json").read_text())
+            self.assertEqual(record["phase"], "failed")
+            self.assertIn("Vector start failed", record["error"])
+            self.assertEqual(ingress.call_args_list[-2:], [
+                mock.call(configuration(), False), mock.call(configuration(), False, permanent=True)])
+
+    def test_invalid_search_processing_does_not_interrupt_ingest(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, command, ingress = self.processing_fixture(stack)
+            before = (directory / "runtime.json").read_text()
+            command.side_effect = setup.SetupError("Invalid VRL")
+            with self.assertRaisesRegex(setup.SetupError, "Invalid VRL"):
+                setup.configure_search_processing(self.processing_request(directory, {
+                    "labels": {"syslog_tcp": "", "syslog_udp": "", "syslog_tls": ""},
+                    "cisco": True, "vrl": "invalid"}))
+            self.assertEqual((directory / "runtime.json").read_text(), before)
+            self.assertFalse((directory / "etc/vector/search-processing.yaml").exists())
+            ingress.assert_not_called()
+            self.assertEqual(command.call_count, 1)
+
+    def test_search_processing_can_be_reconfigured_without_duplicate_sink_inputs(self) -> None:
+        with contextlib.ExitStack() as stack:
+            directory, _, _ = self.processing_fixture(stack)
+            settings = {"labels": {"syslog_tcp": "first", "syslog_udp": "", "syslog_tls": ""},
+                        "cisco": True, "vrl": ""}
+            request = self.processing_request(directory, settings)
+            setup.configure_search_processing(request)
+            settings["labels"]["syslog_tcp"] = "second"
+            request = self.processing_request(directory, settings)
+            setup.configure_search_processing(request)
+            sink = (directory / "etc/vector/search-sink.yaml").read_text()
+            self.assertEqual(sink.count("- search_custom\n"), 1)
+            self.assertEqual(sink.count("- search_custom_failed\n"), 1)
+            self.assertEqual(json.loads((directory / "runtime.json").read_text())
+                             ["search_processing"]["inputs"]["syslog_tcp"]["label"], "second")
 
     def test_activation_refuses_build_hosts_unconfirmed_and_legacy_setup(self) -> None:
         with mock.patch.object(setup, "appliance", return_value=False), mock.patch.object(setup, "command") as command:
@@ -259,6 +661,32 @@ class RuntimeTests(unittest.TestCase):
             self.assertFalse(setup.SYSLOG_TLS_PRIVATE.exists())
             self.assertFalse(any("stop" in call.args[0] for call in command.call_args_list))
 
+    def test_tls_replacement_requires_coverage_for_current_and_new_interface_addresses(self) -> None:
+        with contextlib.ExitStack() as stack:
+            _, command, _, request = self.tls_fixture(stack)
+            spec = {"name": "edge", "interface": "ens224", "family": 4, "protocol": "tls",
+                    "port": 6514, "trusted_cidr": "198.51.100.0/24"}
+            record = setup.runtime_record()
+            record["additional_listeners"] = {
+                "listeners": [spec], "bindings": [{"name": "edge", "address": "192.0.2.20"}]}
+            setup.save_runtime(record)
+            setup.atomic_write(setup.SYSLOG_TLS_STATE, json.dumps({
+                "schema_version": 1, "phase": "ready", "address": "192.0.2.10", "trusted_cidr": "192.0.2.0/24"}))
+            stack.enter_context(mock.patch.object(setup, "network_inventory", return_value=[
+                {"name": "ens224", "up": True, "addresses": [
+                    {"address": "192.0.2.21/24", "family": 4, "scope": "global", "ready": True}]}]))
+            names = stack.enter_context(mock.patch.object(setup, "certificate_names"))
+            ingress = stack.enter_context(mock.patch.object(setup, "ingress"))
+            command.side_effect = lambda args, **kwargs: (
+                "\n".join(setup.SYSLOG_TLS_SECRETS) if args[1:3] == ["secret", "ls"] else "")
+            for covered, missing in (({"192.0.2.10", "192.0.2.20"}, "192.0.2.21"),
+                                     ({"192.0.2.10", "192.0.2.21"}, "192.0.2.20")):
+                names.return_value = (set(), covered)
+                with self.subTest(missing=missing), self.assertRaisesRegex(setup.SetupError, f"does not cover.*{missing}"):
+                    setup.configure_syslog_tls(request)
+            ingress.assert_not_called()
+            self.assertFalse(any("stop" in call.args[0] for call in command.call_args_list))
+
     def test_tls_secret_failure_is_durable_and_closes_all_ingress(self) -> None:
         with contextlib.ExitStack() as stack:
             _, command, config, request = self.tls_fixture(stack)
@@ -298,3 +726,11 @@ class RuntimeTests(unittest.TestCase):
             sleep = stack.enter_context(mock.patch.object(setup.time, "sleep"))
             setup.wait_vector(config)
             sleep.assert_called_once_with(1)
+
+    def test_vector_readiness_recognizes_ipv6_listener(self) -> None:
+        with (mock.patch.object(setup, "listener_endpoints", return_value=[("2001:db8::1", 6514, "tcp")]),
+              mock.patch.object(setup, "command", side_effect=["[2001:db8::1]:6514", ""]) as command,
+              mock.patch.object(setup.time, "sleep") as sleep):
+            setup.wait_vector(configuration())
+            self.assertEqual(command.call_count, 2)
+            sleep.assert_not_called()

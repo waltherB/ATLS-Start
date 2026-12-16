@@ -23,11 +23,12 @@ from dataclasses import asdict, dataclass
 from typing import TypedDict
 
 if __package__:
-    from . import atls_archive, atls_dashboards, atls_forensics, atls_platform, atls_search
+    from . import atls_archive, atls_dashboards, atls_forensics, atls_listeners, atls_platform, atls_search
 else:
     import atls_archive
     import atls_dashboards
     import atls_forensics
+    import atls_listeners
     import atls_platform
     import atls_search
 
@@ -55,6 +56,9 @@ FORENSIC_DESTINATION = Path("/var/lib/atls/setup/forensic-destination.json")
 COCKPIT_CERT = Path("/etc/atls/cockpit/ws-certs.d/50-atls.cert")
 COCKPIT_KEY = Path("/etc/atls/cockpit/ws-certs.d/50-atls.key")
 MANAGEMENT_ZONE = Path("/etc/firewalld/zones/public.xml")
+NETWORK_CHANGE_JOURNAL = Path("/var/lib/atls/network-change.json")
+NETWORK_INTERFACE_JOURNAL = Path("/var/lib/atls/setup/interface-change.json")
+LEGACY_NETWORK_INTERFACE_JOURNAL = Path("/run/atls/interface-change.json")
 ETC = Path("/etc/atls")
 VECTOR_ASSETS = Path("/usr/share/atls/vector")
 SYSLOG_TLS_STATE = Path("/var/lib/atls/setup/syslog-tls.json")
@@ -90,6 +94,15 @@ CERTIFICATE_RENEW_BEFORE = 7 * 24 * 60 * 60
 
 class SetupError(Exception):
     pass
+
+
+def require_network_recovery_complete() -> None:
+    if NETWORK_CHANGE_JOURNAL.exists():
+        raise SetupError("An unfinished management network change requires atls-network --rollback from the VM console")
+
+
+def interface_change_pending() -> bool:
+    return NETWORK_INTERFACE_JOURNAL.exists() or LEGACY_NETWORK_INTERFACE_JOURNAL.exists()
 
 
 @dataclass(frozen=True)
@@ -252,6 +265,42 @@ def inventory() -> Inventory:
         disks=disks, ingest_addresses=sorted(set(addresses)),
         boot_id=str(uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())),
     )
+
+
+def network_inventory() -> list[dict[str, object]]:
+    interfaces = run_json(["/usr/sbin/ip", "-json", "address", "show"])
+    if not isinstance(interfaces, list):
+        raise SetupError("ip returned an invalid interface list")
+    result = []
+    for value in interfaces:
+        interface = mapping(value, "Interface")
+        name, flags, entries = interface.get("ifname"), interface.get("flags"), interface.get("addr_info")
+        if (not isinstance(name, str) or not name or not isinstance(flags, list) or
+                not all(isinstance(flag, str) for flag in flags) or not isinstance(entries, list)):
+            raise SetupError("ip returned incomplete interface metadata")
+        if "LOOPBACK" in flags:
+            continue
+        addresses = []
+        for value in entries:
+            entry = mapping(value, "Interface address")
+            family = entry.get("family")
+            if family not in ("inet", "inet6"):
+                continue
+            address, prefix, scope = entry.get("local"), entry.get("prefixlen"), entry.get("scope")
+            address_flags = entry.get("flags", [])
+            if not isinstance(address, str) or type(prefix) is not int or not isinstance(scope, str):
+                raise SetupError("ip returned incomplete interface address metadata")
+            if not isinstance(address_flags, list) or not all(isinstance(flag, str) for flag in address_flags):
+                raise SetupError("ip returned invalid interface address flags")
+            parsed = ipaddress.ip_interface(f"{address}/{prefix}")
+            if parsed.version != (4 if family == "inet" else 6):
+                raise SetupError("ip returned an inconsistent interface address family")
+            flags_lower = {flag.lower() for flag in address_flags}
+            ready = not ({"tentative", "dadfailed"} & flags_lower or
+                         entry.get("tentative") is True or entry.get("dadfailed") is True)
+            addresses.append({"address": str(parsed), "family": parsed.version, "scope": scope, "ready": ready})
+        result.append({"name": name, "up": "UP" in flags, "addresses": addresses})
+    return sorted(result, key=lambda item: str(item["name"]))
 
 
 def ingest_network(address: object, cidr: object) -> tuple[str, str]:
@@ -1436,13 +1485,54 @@ def syslog_tls_rule(record: dict[str, object]) -> str:
             'port port="6514" protocol="tcp" accept')
 
 
-def listener_endpoints(config: Configuration) -> list[tuple[str, int, str]]:
+def legacy_listener_endpoints(config: Configuration) -> list[tuple[str, int, str]]:
     endpoints = [(config["ingest_address"], 514, protocol) for protocol in listener_protocols(config)]
     tls = syslog_tls_record()
     if tls is not None:
         address, _ = ingest_network(tls.get("address"), tls.get("trusted_cidr"))
         endpoints.append((address, 6514, "tcp"))
     return endpoints
+
+
+def additional_listener_state(record: dict[str, object] | None = None) -> tuple[list[atls_listeners.Listener], list[atls_listeners.Binding]]:
+    if record is None:
+        if not RUNTIME_STATE.exists():
+            return [], []
+        record = runtime_record()
+    value = record.get("additional_listeners")
+    if value is None:
+        return [], []
+    state = mapping(value, "Additional listeners")
+    if set(state) != {"listeners", "bindings"}:
+        raise SetupError("Invalid additional listener state")
+    listeners = atls_listeners.listeners(state["listeners"])
+    return listeners, atls_listeners.bindings(state["bindings"], listeners)
+
+
+def additional_endpoints(record: dict[str, object] | None = None) -> list[tuple[str, int, str]]:
+    listeners, bindings = additional_listener_state(record)
+    by_name = {item["name"]: item for item in listeners}
+    return [(binding["address"], by_name[binding["name"]]["port"],
+             "tcp" if by_name[binding["name"]]["protocol"] == "tls" else by_name[binding["name"]]["protocol"])
+            for binding in bindings]
+
+
+def listener_endpoints(config: Configuration) -> list[tuple[str, int, str]]:
+    return legacy_listener_endpoints(config) + additional_endpoints()
+
+
+def additional_firewall_rules(record: dict[str, object] | None = None) -> list[str]:
+    listeners, bindings = additional_listener_state(record)
+    by_name = {item["name"]: item for item in listeners}
+    rules = []
+    for binding in bindings:
+        spec = by_name[binding["name"]]
+        rules.append(
+            f'rule family="ipv{spec["family"]}" source address="{spec["trusted_cidr"]}" '
+            f'destination address="{binding["address"]}" port port="{spec["port"]}" '
+            f'protocol="{"tcp" if spec["protocol"] == "tls" else spec["protocol"]}" accept'
+        )
+    return rules
 
 
 def verify_syslog_tls(record: dict[str, object]) -> None:
@@ -1464,6 +1554,22 @@ def verify_syslog_tls(record: dict[str, object]) -> None:
     for filename in ("server.crt", "syslog-ca.crt"):
         command(["/usr/bin/openssl", "x509", "-in", str(SYSLOG_TLS_PRIVATE / filename),
                  "-noout", "-checkend", "0"])
+
+
+def verify_additional_tls_certificate(certificate: Path, listeners: list[atls_listeners.Listener],
+                                      bindings: list[atls_listeners.Binding]) -> None:
+    names = {item["name"] for item in listeners if item["protocol"] == "tls"}
+    addresses = {item["address"] for item in bindings if item["name"] in names}
+    if not addresses:
+        return
+    _, ip_names = certificate_names(certificate)
+    try:
+        covered = {str(ipaddress.ip_address(name)) for name in ip_names}
+    except ValueError as error:
+        raise SetupError("Certificate contains an invalid IP subject alternative name") from error
+    missing = sorted(addresses - covered)
+    if missing:
+        raise SetupError(f"Shared TLS certificate does not cover additional listener addresses: {', '.join(missing)}")
 
 
 def syslog_tls_status() -> dict[str, object]:
@@ -1501,6 +1607,9 @@ def configure_syslog_tls(value: object) -> dict[str, object]:
     lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require_network_recovery_complete()
+        if interface_change_pending():
+            raise SetupError("Finish or inspect the pending interface change before changing TLS listeners")
         runtime = runtime_record()
         if runtime.get("phase") != "ready":
             raise SetupError("TLS syslog requires healthy activated logging, outside disk preservation")
@@ -1510,6 +1619,8 @@ def configure_syslog_tls(value: object) -> dict[str, object]:
         if address not in inventory()["ingest_addresses"]:
             raise SetupError("TLS syslog address is not currently assigned")
         previous = syslog_tls_record()
+        if (address, 6514, "tcp") in additional_endpoints(runtime):
+            raise SetupError("TLS syslog would conflict with an additional listener")
         if previous is None and (SYSLOG_TLS_PRIVATE.exists() or SYSLOG_TLS_OVERRIDE.exists()):
             raise SetupError("Orphaned TLS syslog files require recovery inspection")
         record: dict[str, object] = {
@@ -1529,6 +1640,10 @@ def configure_syslog_tls(value: object) -> dict[str, object]:
             for filename, text in material.items():
                 atomic_write(directory / filename, text)
             validate_certificate_files(directory / "server.crt", directory / "server.key", address=address)
+            additional, bindings = additional_listener_state(runtime)
+            if any(item["protocol"] == "tls" for item in additional):
+                desired = atls_listeners.resolve(additional, network_inventory())
+                verify_additional_tls_certificate(directory / "server.crt", additional, bindings + desired)
             # Use one explicit CA so its trust and expiry can be audited without ambiguity.
             ca_text = material["syslog-ca.crt"]
             if (ca_text.count("-----BEGIN CERTIFICATE-----") != 1 or
@@ -1635,6 +1750,7 @@ def ingress(config: Configuration, enabled: bool, *, permanent: bool = False) ->
     tls = syslog_tls_record()
     if tls is not None:
         rules.append(syslog_tls_rule(tls))
+    rules.extend(additional_firewall_rules())
     for rule in rules:
         if firewall_query(rule, permanent=permanent) == enabled:
             continue
@@ -1657,6 +1773,84 @@ def save_runtime(record: dict[str, object]) -> None:
     atomic_write(RUNTIME_STATE, json.dumps(record, sort_keys=True, indent=2) + "\n")
 
 
+def search_processing(value: object) -> dict[str, object]:
+    request = mapping(value, "Search processing")
+    transports = ("syslog_tcp", "syslog_udp", "syslog_tls")
+    if set(request) == {"labels", "cisco", "vrl"}:
+        labels = mapping(request["labels"], "Source labels")
+        if set(labels) != set(transports):
+            raise SetupError("A label is required for each syslog transport")
+        request = {"inputs": {name: {"label": labels[name], "cisco": request["cisco"], "vrl": request["vrl"]}
+                              for name in transports}}
+    if set(request) not in ({"inputs"}, {"inputs", "listeners"}):
+        raise SetupError("Search processing has missing or unknown fields")
+    inputs = mapping(request["inputs"], "Search inputs")
+    if set(inputs) != set(transports):
+        raise SetupError("Search processing requires settings for each syslog transport")
+    overrides = mapping(request.get("listeners", {}), "Additional listener processing")
+    if len(overrides) > 16 or any(not re.fullmatch(r"[a-z][a-z0-9_]{0,23}", name) for name in overrides):
+        raise SetupError("Invalid additional listener processing names")
+
+    def normalize(name: str, value: object) -> dict[str, object]:
+        settings = mapping(value, f"{name} search processing")
+        if set(settings) != {"label", "cisco", "vrl"}:
+            raise SetupError(f"{name}: search processing has missing or unknown fields")
+        label = settings["label"]
+        if (not isinstance(label, str) or len(label.encode()) > 128 or
+                any(ord(char) < 32 for char in label)):
+            raise SetupError("Source labels must be text of at most 128 bytes without control characters")
+        if not isinstance(settings["cisco"], bool):
+            raise SetupError("Cisco extraction must be a boolean")
+        vrl = settings["vrl"]
+        if not isinstance(vrl, str) or len(vrl.encode()) > 16384:
+            raise SetupError("Custom VRL must be text of at most 16 KiB per input")
+        return {"label": label, "cisco": settings["cisco"], "vrl": vrl}
+
+    return {"inputs": {name: normalize(name, inputs[name]) for name in transports},
+            "listeners": {name: normalize(name, value) for name, value in overrides.items()}}
+
+
+def search_processing_yaml(settings: dict[str, object]) -> str:
+    normalized = search_processing(settings)
+    inputs = mapping(normalized["inputs"], "Search inputs")
+    overrides = mapping(normalized["listeners"], "Additional listener processing")
+    builtin_branches: list[str] = []
+    custom_branches: list[str] = []
+    conditions = [(f'%atls_listener == {json.dumps(name)}', value) for name, value in overrides.items()]
+    conditions.extend((f'.transport == {json.dumps(name)}', value) for name, value in inputs.items())
+    for condition, value in conditions:
+        item = mapping(value, "Search processing settings")
+        lines: list[str] = []
+        label = item["label"]
+        if label:
+            lines.append(f'.source_label = {json.dumps(label, ensure_ascii=False)}')
+        if not item["cisco"]:
+            lines.append('.atls_skip_cisco = true')
+        vrl = item["vrl"]
+        builtin_branches.append(f'if {condition} {{\n{"; ".join(lines) or "."}\n}}')
+        custom_branches.append(f'if {condition} {{\n{vrl or "."}\n}}')
+    builtin = " else ".join(builtin_branches)
+    custom = " else ".join(custom_branches) + ' else { log("ATLS unknown syslog transport", level: "error"); abort }'
+    return (
+        "transforms:\n"
+        "  search_enrichment:\n"
+        "    type: remap\n"
+        "    inputs: [raw_envelope]\n"
+        f"    source: {json.dumps(builtin, ensure_ascii=False)}\n"
+        "  search_custom:\n"
+        "    type: remap\n"
+        "    inputs: [search_enrichment]\n"
+        "    drop_on_error: true\n"
+        "    drop_on_abort: true\n"
+        "    reroute_dropped: true\n"
+        f"    source: {json.dumps(custom, ensure_ascii=False)}\n"
+        "  search_custom_failed:\n"
+        "    type: remap\n"
+        "    inputs: [search_custom.dropped]\n"
+        '    source: \'del(.metadata); log("ATLS custom search transform failed; indexing unmodified event", level: "error")\'\n'
+    )
+
+
 def runtime_configuration(record: dict[str, object]) -> Configuration:
     config = configuration(record.get("configuration"))
     storage = storage_status()
@@ -1668,9 +1862,14 @@ def runtime_configuration(record: dict[str, object]) -> Configuration:
     expected = {"opensearch/opensearch.yml"}
     if listener_endpoints(config):
         expected.update(("vector/envelope.yaml", "vector/search-sink.yaml"))
+        if "search_processing" in record:
+            search_processing(record["search_processing"])
+            expected.add("vector/search-processing.yaml")
         if "vector/health-metrics.yaml" in manifest:
             expected.add("vector/health-metrics.yaml")
         expected.update(f"vector/syslog-{protocol}.yaml" for protocol in listener_protocols(config))
+    additional, resolved = additional_listener_state(record)
+    expected.update(atls_listeners.render(additional, resolved, VECTOR_ASSETS))
     tls = syslog_tls_record()
     if tls is not None:
         verify_syslog_tls(tls)
@@ -1737,6 +1936,299 @@ def runtime_status() -> dict[str, object]:
             "usage_percent": usage_percent(config), "configuration": config,
             "guardrail_level": record.get("guardrail_level"), "last_checked_at": record.get("updated_at"),
             "ingest_paused": record["phase"] == "preservation"}
+
+
+def verify_search_processing_mapping() -> None:
+    def verify_mappings(value: object) -> None:
+        mappings = mapping(value, "Search mappings")
+        properties = mapping(mappings.get("properties"), "Search mapping properties")
+        source_label = properties.get("source_label")
+        cisco_option = properties.get("atls_skip_cisco")
+        if (mappings.get("dynamic") not in (True, "true") or
+                not isinstance(source_label, dict) or source_label.get("type") != "keyword" or
+                not isinstance(cisco_option, dict) or cisco_option.get("type") != "boolean"):
+            raise SetupError("Search processing requires a new installation with compatible index mappings")
+
+    prepared = mapping(json.loads((SEARCH / "log-template.json").read_text()), "Prepared index template")
+    verify_mappings(mapping(prepared.get("template"), "Prepared template").get("mappings"))
+    aliases = mapping(atls_search.api(SEARCH, "GET", "_alias/atls-logs-write"), "Write alias")
+    write_indices = []
+    for name, value in aliases.items():
+        alias = mapping(mapping(mapping(value, "Index alias").get("aliases"), "Aliases").get("atls-logs-write"),
+                        "Write alias")
+        if alias.get("is_write_index") is True:
+            write_indices.append(name)
+    if len(write_indices) != 1 or not re.fullmatch(r"atls-logs-[0-9]+", write_indices[0]):
+        raise SetupError("Search processing requires one recognized active write index")
+    index = write_indices[0]
+    current = mapping(atls_search.api(SEARCH, "GET", f"{index}/_mapping"), "Current index mapping")
+    verify_mappings(mapping(current.get(index), "Write index").get("mappings"))
+    current_settings = mapping(atls_search.api(SEARCH, "GET", f"{index}/_settings?flat_settings=true"),
+                               "Current index settings")
+    settings = mapping(mapping(current_settings.get(index), "Write index").get("settings"), "Index settings")
+    if settings.get("index.default_pipeline") != "atls-log-enrichment-v1":
+        raise SetupError("The write index does not use the expected enrichment pipeline")
+    templates = mapping(atls_search.api(SEARCH, "GET", "_index_template/atls-logs"), "Index templates")
+    entries = templates.get("index_templates")
+    if not isinstance(entries, list) or len(entries) != 1:
+        raise SetupError("Search processing requires the ATLS rollover template")
+    template = mapping(mapping(entries[0], "Index template").get("index_template"), "Index template")
+    if template.get("index_patterns") != prepared.get("index_patterns"):
+        raise SetupError("The rollover template does not match the prepared index patterns")
+    rollover = mapping(template.get("template"), "Rollover template")
+    verify_mappings(rollover.get("mappings"))
+    rollover_settings = mapping(rollover.get("settings"), "Rollover settings")
+    nested_settings = rollover_settings.get("index")
+    pipeline_name = (nested_settings.get("default_pipeline") if isinstance(nested_settings, dict)
+                     else rollover_settings.get("index.default_pipeline"))
+    if pipeline_name != "atls-log-enrichment-v1":
+        raise SetupError("The rollover template does not use the expected enrichment pipeline")
+    prepared_pipeline = mapping(json.loads((SEARCH / "log-enrichment-pipeline.json").read_text()),
+                                "Prepared enrichment pipeline")
+    if "atls_skip_cisco" not in json.dumps(prepared_pipeline.get("processors")):
+        raise SetupError("Search processing requires the current Cisco enrichment pipeline")
+    installed = mapping(atls_search.api(SEARCH, "GET", "_ingest/pipeline/atls-log-enrichment-v1"),
+                        "Installed enrichment pipeline")
+    pipeline = mapping(installed.get("atls-log-enrichment-v1"), "Enrichment pipeline")
+    if pipeline.get("processors") != prepared_pipeline.get("processors"):
+        raise SetupError("Search enrichment pipeline differs from the prepared configuration")
+
+
+def search_processing_status() -> dict[str, object]:
+    status = runtime_status()
+    if not status.get("enabled") or status.get("phase") != "ready":
+        return {"configuration_available": False, "phase": status.get("phase"),
+                "error": status.get("error")}
+    record = runtime_record()
+    config = runtime_configuration(record)
+    if not listener_endpoints(config):
+        return {"configuration_available": False, "phase": "no-listeners"}
+    verify_search_processing_mapping()
+    settings = record.get("search_processing", {
+        "labels": {"syslog_tcp": "", "syslog_udp": "", "syslog_tls": ""},
+        "cisco": True, "vrl": "",
+    })
+    additional, _ = additional_listener_state(record)
+    normalized = search_processing(settings)
+    return {"configuration_available": True, "phase": "ready", "settings": normalized,
+            "additional_listeners": [{"name": item["name"], "protocol": item["protocol"]} for item in additional],
+            "revision": search_processing_revision(normalized, additional)}
+
+
+def search_processing_revision(settings: dict[str, object], listeners: list[atls_listeners.Listener]) -> str:
+    return hashlib.sha256(json.dumps([settings, listeners], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def validate_vector_configuration(manifest: dict[str, object], replacements: dict[str, str | None]) -> None:
+    vector_files = {Path(relative).name for relative in manifest if relative.startswith("vector/")}
+    actual_files = {path.name for path in (ETC / "vector").iterdir()
+                    if path.suffix in (".yaml", ".yml", ".toml", ".json")}
+    if actual_files != vector_files:
+        raise SetupError("Unmanaged Vector configuration requires inspection before making changes")
+    with tempfile.TemporaryDirectory(prefix="atls-vector-validation-", dir="/run") as temporary:
+        directory = Path(temporary)
+        directory.chmod(0o755)
+        replaced_names = {Path(relative).name for relative in replacements}
+        for name in vector_files - replaced_names:
+            (directory / name).write_bytes((ETC / "vector" / name).read_bytes())
+        for relative, text in replacements.items():
+            if text is not None:
+                (directory / Path(relative).name).write_text(text)
+        for path in directory.iterdir():
+            path.chmod(0o644)
+        command(["/usr/bin/podman", "run", "--rm", "--pull=never", "--network=none",
+                 "--read-only", "--user=65532:65532", "--cap-drop=all",
+                 "--security-opt=no-new-privileges", "--memory=256m", "--pids-limit=100",
+                 "--volume", f"{directory}:/etc/vector:ro,Z", IMAGES["vector"],
+                 "validate", "--no-environment", "--config-dir", "/etc/vector"])
+
+
+def configure_search_processing(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Search processing is allowed only on an enrolled bootc appliance")
+    request = mapping(value, "Search processing request")
+    if set(request) != {"confirmation", "settings", "revision"} or request["confirmation"] != "CONFIGURE SEARCH PROCESSING":
+        raise SetupError("Explicit CONFIGURE SEARCH PROCESSING confirmation is required")
+    settings = search_processing(request["settings"])
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record = runtime_record()
+        if record.get("phase") != "ready":
+            raise SetupError("Search processing requires healthy activated logging")
+        config = runtime_configuration(record)
+        additional, bindings = additional_listener_state(record)
+        current = search_processing(record.get("search_processing", {
+            "labels": {"syslog_tcp": "", "syslog_udp": "", "syslog_tls": ""}, "cisco": True, "vrl": ""}))
+        if request["revision"] != search_processing_revision(current, additional):
+            raise SetupError("Search processing or listeners changed since the last refresh; refresh before retrying")
+        if set(mapping(settings["listeners"], "Additional listener processing")) - {item["name"] for item in additional}:
+            raise SetupError("Search processing refers to an unknown additional listener")
+        if not listener_endpoints(config):
+            raise SetupError("Configure a syslog listener before search processing")
+        verify_search_processing_mapping()
+        if max(usage_percent(config).values()) >= 90:
+            raise SetupError("Search processing cannot change while disk preservation is required")
+        manifest = mapping(record.get("files"), "Runtime manifest")
+        sink = (ETC / "vector/search-sink.yaml").read_text()
+        old_inputs = "      - raw_envelope"
+        new_inputs = "      - search_custom\n      - search_custom_failed"
+        if "search_processing" in record:
+            if sink.count(new_inputs) != 1:
+                raise SetupError("Search sink inputs do not match the saved processing configuration")
+            sink = sink.replace(new_inputs, old_inputs)
+        if sink.count(old_inputs) != 1:
+            raise SetupError("Search sink inputs do not match the expected configuration")
+        sink = sink.replace(old_inputs, new_inputs)
+        processing = search_processing_yaml(settings)
+        extra_files = atls_listeners.render(additional, bindings, VECTOR_ASSETS)
+        replacements = {"vector/search-sink.yaml": sink, "vector/search-processing.yaml": processing, **extra_files}
+        validate_vector_configuration(manifest, replacements)
+        record["phase"] = "configuring-search-processing"
+        save_runtime(record)
+        try:
+            ingress(config, False)
+            ingress(config, False, permanent=True)
+            command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+            for relative, text in replacements.items():
+                atomic_write(ETC / relative, text, 0o644)
+                manifest[relative] = hashlib.sha256(text.encode()).hexdigest()
+            record.update(files=manifest, search_processing=settings)
+            save_runtime(record)
+            command(["/usr/bin/systemctl", "start", "atls-vector.service"])
+            wait_vector(config)
+            record["phase"] = "ready"
+            save_runtime(record)
+            ingress(config, True, permanent=True)
+            ingress(config, True)
+        except (SetupError, ValueError, OSError) as error:
+            errors = []
+            for operation in (lambda: command(["/usr/bin/systemctl", "stop", "atls-vector.service"]),
+                              lambda: ingress(config, False), lambda: ingress(config, False, permanent=True)):
+                try:
+                    operation()
+                except (SetupError, ValueError, OSError) as cleanup_error:
+                    errors.append(str(cleanup_error))
+            record.update(phase="failed", error=str(error), cleanup_errors=errors)
+            save_runtime(record)
+            raise SetupError(f"{error}" + (f"; cleanup failed: {errors}" if errors else "")) from error
+        return search_processing_status()
+    finally:
+        os.close(lock)
+
+
+def additional_listeners_status() -> dict[str, object]:
+    interfaces = network_inventory()
+    status = runtime_status()
+    if not status.get("enabled") or status.get("phase") != "ready":
+        return {"configuration_available": False, "phase": status.get("phase"),
+                "error": status.get("error"), "interfaces": interfaces, "listeners": [], "bindings": []}
+    record = runtime_record()
+    config = runtime_configuration(record)
+    listeners, bindings = additional_listener_state(record)
+    return {"configuration_available": bool(legacy_listener_endpoints(config)), "phase": "ready",
+            "interfaces": interfaces, "listeners": listeners, "bindings": bindings,
+            "revision": additional_listeners_revision(listeners)}
+
+
+def additional_listeners_revision(listeners: list[atls_listeners.Listener]) -> str:
+    return hashlib.sha256(json.dumps(listeners, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def apply_additional_listeners(record: dict[str, object], config: Configuration,
+                               listeners: list[atls_listeners.Listener],
+                               resolved: list[atls_listeners.Binding], *, paused: bool) -> None:
+    if not legacy_listener_endpoints(config):
+        raise SetupError("An existing plaintext or TLS syslog listener is required")
+    if any(item["protocol"] == "tls" for item in listeners):
+        tls = syslog_tls_record()
+        if tls is None or tls.get("phase") != "ready":
+            raise SetupError("Configure the shared mutual-TLS listener and credentials first")
+        verify_additional_tls_certificate(SYSLOG_TLS_PRIVATE / "server.crt", listeners, resolved)
+    candidate = {**record, "additional_listeners": {"listeners": listeners, "bindings": resolved}}
+    if "search_processing" in record:
+        overrides = mapping(search_processing(record["search_processing"])["listeners"], "Additional listener processing")
+        if set(overrides) - {item["name"] for item in listeners}:
+            raise SetupError("Remove the listener's search processing override before removing the listener")
+    endpoints = legacy_listener_endpoints(config) + additional_endpoints(candidate)
+    if len(set(endpoints)) != len(endpoints):
+        raise SetupError("Two syslog listeners would bind the same address, protocol and port")
+    old_rules = set(additional_firewall_rules(record))
+    for rule in set(additional_firewall_rules(candidate)) - old_rules:
+        if firewall_query(rule) or firewall_query(rule, permanent=True):
+            raise SetupError("An additional listener firewall rule already exists; inspect before configuring")
+    previous, old_bindings = additional_listener_state(record)
+    old_files = atls_listeners.render(previous, old_bindings, VECTOR_ASSETS)
+    new_files = atls_listeners.render(listeners, resolved, VECTOR_ASSETS)
+    manifest = mapping(record.get("files"), "Runtime manifest")
+    replacements: dict[str, str | None] = {name: None for name in old_files}
+    replacements.update(new_files)
+    validate_vector_configuration(manifest, replacements)
+    record["phase"] = "configuring-additional-listeners"
+    save_runtime(record)
+    try:
+        ingress(config, False)
+        ingress(config, False, permanent=True)
+        command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
+        for relative in old_files.keys() - new_files.keys():
+            (ETC / relative).unlink()
+            del manifest[relative]
+        for relative, text in new_files.items():
+            atomic_write(ETC / relative, text, 0o644)
+            manifest[relative] = hashlib.sha256(text.encode()).hexdigest()
+        record.update(files=manifest, additional_listeners=candidate["additional_listeners"])
+        save_runtime(record)
+        if not paused:
+            command(["/usr/bin/systemctl", "start", "atls-vector.service"])
+            wait_vector(config)
+        record["phase"] = "preservation" if paused else "ready"
+        save_runtime(record)
+        ingress(config, True, permanent=True)
+        if not paused:
+            ingress(config, True)
+    except (SetupError, ValueError, OSError) as error:
+        errors = []
+        for operation in (lambda: command(["/usr/bin/systemctl", "stop", "atls-vector.service"]),
+                          lambda: ingress(config, False), lambda: ingress(config, False, permanent=True)):
+            try:
+                operation()
+            except (SetupError, ValueError, OSError) as cleanup_error:
+                errors.append(str(cleanup_error))
+        record.update(phase="failed", error=str(error), cleanup_errors=errors)
+        save_runtime(record)
+        raise SetupError(f"{error}" + (f"; cleanup failed: {errors}" if errors else "")) from error
+
+
+def configure_additional_listeners(value: object) -> dict[str, object]:
+    if not appliance():
+        raise SetupError("Additional listeners are allowed only on an enrolled bootc appliance")
+    request = mapping(value, "Additional listener request")
+    if set(request) != {"confirmation", "listeners", "revision"} or request["confirmation"] != "CONFIGURE LISTENERS":
+        raise SetupError("Explicit CONFIGURE LISTENERS confirmation is required")
+    listeners = atls_listeners.listeners(request["listeners"])
+    lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require_network_recovery_complete()
+        if interface_change_pending():
+            raise SetupError("Finish or inspect the pending interface change before changing listeners")
+        record = runtime_record()
+        if record.get("phase") != "ready":
+            raise SetupError("Additional listeners require healthy activated logging")
+        config = runtime_configuration(record)
+        current, _ = additional_listener_state(record)
+        if request["revision"] != additional_listeners_revision(current):
+            raise SetupError("Additional listeners changed since the last refresh; refresh before retrying")
+        if max(usage_percent(config).values()) >= 90:
+            raise SetupError("Listeners cannot change while disk preservation is required")
+        interfaces = network_inventory()
+        if any(spec["interface"] not in {item["name"] for item in interfaces} for spec in listeners):
+            raise SetupError("Each selected interface must currently exist")
+        resolved = atls_listeners.resolve(listeners, interfaces)
+        apply_additional_listeners(record, config, listeners, resolved, paused=False)
+        return additional_listeners_status()
+    finally:
+        os.close(lock)
 
 
 def dashboards_endpoint() -> tuple[str, str]:
@@ -1989,6 +2481,7 @@ def replace_certificate(value: object) -> dict[str, object]:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise SetupError("Another setup or certificate operation is in progress") from error
+        require_network_recovery_complete()
         with tempfile.TemporaryDirectory(prefix="atls-certificate-upload-", dir="/run") as temporary:
             cert_path, key_path = Path(temporary) / "uploaded.crt", Path(temporary) / "uploaded.key"
             atomic_write(cert_path, certificate)
@@ -2047,6 +2540,7 @@ def renew_certificates() -> dict[str, object]:
     lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        require_network_recovery_complete()
         renewed: list[str] = []
         skipped: list[str] = []
         status = certificates_status()
@@ -2085,6 +2579,7 @@ def renew_certificate(value: object) -> dict[str, object]:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise SetupError("Another setup or certificate operation is in progress") from error
+        require_network_recovery_complete()
         return renew_one_certificate(service)
     finally:
         os.close(lock)
@@ -2128,6 +2623,7 @@ def install_dashboards(value: object) -> dict[str, object]:
     lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require_network_recovery_complete()
         if DASHBOARDS_STATE.exists() or DASHBOARDS_CERT.exists() or (ETC / "dashboards").exists():
             raise SetupError("Dashboards setup already exists; inspect its status before recovery")
         status = dashboards_status()
@@ -2232,11 +2728,16 @@ def wait_search(*, initialized: bool) -> None:
     raise SetupError(f"Search readiness timed out: {last_error}")
 
 
+def listener_socket_address(address: str, port: int) -> str:
+    ip = ipaddress.ip_address(address)
+    return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+
+
 def wait_vector(config: Configuration) -> None:
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         listening = all(
-            f"{address}:{port}" in command([
+            listener_socket_address(address, port) in command([
                 "/usr/sbin/ss", "--no-header", "--listening", "--numeric", f"--{protocol}",
             ]).split()
             for address, port, protocol in listener_endpoints(config)
@@ -2299,6 +2800,9 @@ def activate_runtime(value: object) -> dict[str, object]:
     lock = os.open("/run/atls-setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require_network_recovery_complete()
+        if interface_change_pending():
+            raise SetupError("Finish or inspect the pending interface change before activating logging")
         if (RUNTIME_STATE.exists() or any((ETC / name).exists() for name in
                                         ("enrolled", "runtime-ready", "opensearch", "vector"))):
             raise SetupError("Runtime setup already exists; inspect runtime status; do not repeat activation")
@@ -2424,12 +2928,17 @@ def guard_runtime(*, boot: bool = False) -> dict[str, object]:
                 ingress(config, False)
                 command(["/usr/bin/systemctl", "start", "atls-opensearch.service"])
                 wait_search(initialized=True)
+            additional, current_bindings = additional_listener_state(record)
+            if additional:
+                desired_bindings = atls_listeners.resolve(additional, network_inventory())
+                if desired_bindings != current_bindings:
+                    apply_additional_listeners(record, config, additional, desired_bindings, paused=paused)
             if paused:
                 command(["/usr/bin/systemctl", "stop", "atls-vector.service"])
                 ingress(config, False)
             elif listener_endpoints(config):
                 if any(address not in inventory()["ingest_addresses"]
-                       for address, _, _ in listener_endpoints(config)):
+                       for address, _, _ in legacy_listener_endpoints(config)):
                     raise SetupError("Planned ingest address is no longer assigned")
                 command(["/usr/bin/systemctl", "start", "atls-vector.service"])
                 if boot or record["phase"] == "preservation":
@@ -2609,14 +3118,18 @@ def main() -> int:
                     for key, value in PROFILES.items()
                 },
             }
+        elif sys.argv[1:] == ["network-inventory"]:
+            response = {"interfaces": network_inventory()}
         elif sys.argv[1:] in (["preview"], ["prepare-storage"], ["prepare-search"], ["activate-runtime"],
                               ["install-dashboards"], ["replace-certificate"], ["renew-certificate"],
                               ["register-cockpit-certificate"], ["configure-syslog-tls"],
+                              ["configure-search-processing"], ["configure-additional-listeners"],
                               ["prepare-archive-storage"], ["install-archive"],
                               ["archive-batches"], ["replay-archive"]):
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required for setup operations")
-            limit = 4_200_000 if sys.argv[1] in ("replace-certificate", "configure-syslog-tls") else 16384
+            limit = (4_200_000 if sys.argv[1] in ("replace-certificate", "configure-syslog-tls") else
+                     2_000_000 if sys.argv[1] == "configure-search-processing" else 16384)
             request = sys.stdin.buffer.read(limit + 1)
             if len(request) > limit:
                 raise SetupError("Configuration exceeds the allowed size")
@@ -2637,6 +3150,10 @@ def main() -> int:
                 response = register_cockpit_certificate(value)
             elif sys.argv[1] == "configure-syslog-tls":
                 response = configure_syslog_tls(value)
+            elif sys.argv[1] == "configure-search-processing":
+                response = configure_search_processing(value)
+            elif sys.argv[1] == "configure-additional-listeners":
+                response = configure_additional_listeners(value)
             elif sys.argv[1] == "prepare-archive-storage":
                 response = prepare_archive_storage(value)
             elif sys.argv[1] == "install-archive":
@@ -2647,6 +3164,14 @@ def main() -> int:
                 response = replay_archive(value)
             else:
                 response = install_dashboards(value)
+        elif sys.argv[1:] == ["additional-listeners-status"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify additional listeners")
+            response = additional_listeners_status()
+        elif sys.argv[1:] == ["search-processing-status"]:
+            if os.geteuid() != 0:
+                raise SetupError("Administrative access is required to verify search processing")
+            response = search_processing_status()
         elif sys.argv[1:] == ["syslog-tls-status"]:
             if os.geteuid() != 0:
                 raise SetupError("Administrative access is required to verify TLS syslog")
@@ -2696,7 +3221,7 @@ def main() -> int:
             if sys.argv[1] == "check-storage" and not response["ready"]:
                 raise SetupError("Dedicated storage is not ready; inspect the storage journal")
         else:
-            raise SetupError("Usage: atls-setup inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|configure-syslog-tls|syslog-tls-status|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage|archive-status|install-archive|archive-batches|replay-archive")
+            raise SetupError("Usage: atls-setup inventory|network-inventory|preview|prepare-storage|storage-status|check-storage|prepare-search|search-status|activate-runtime|runtime-status|start-runtime|guard-runtime|configure-additional-listeners|additional-listeners-status|configure-search-processing|search-processing-status|configure-syslog-tls|syslog-tls-status|install-dashboards|dashboards-status|start-dashboards|certificates-status|replace-certificate|renew-certificate|renew-certificates|register-cockpit-certificate|archive-storage-plan|archive-storage-status|check-archive-storage|prepare-archive-storage|archive-status|install-archive|archive-batches|replay-archive")
         print(json.dumps(response))
         return 0
     except (SetupError, atls_archive.ArchiveError, atls_forensics.ForensicVerificationError, ValueError, OSError) as error:
